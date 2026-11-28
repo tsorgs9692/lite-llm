@@ -45,6 +45,7 @@ from __future__ import annotations
 import hmac
 import json
 import logging
+import threading
 import time
 import urllib.parse
 from datetime import datetime, timezone
@@ -67,6 +68,41 @@ UTC = timezone.utc
 # the memory an unauthenticated client can make the server
 # allocate by claiming a huge Content-Length.
 MAX_BODY_BYTES = 10_000_000
+
+# Largest number of chat completions in flight at once (16).
+# ThreadingHTTPServer spawns a thread per connection and each
+# chat handler can hold up to a 10 MB request body, so unbounded
+# concurrency is an OOM vector on the 512 MB free tier: 16 in
+# flight bounds that to ~160 MB worst case. The 17th concurrent
+# chat gets an immediate 503 + Retry-After instead of being read.
+# One owner + AntiGravity never comes close to 16 at once.
+MAX_CONCURRENT_CHATS = 16
+
+# How long a /health Supabase ping result is reused (seconds).
+# The ping is a PostgREST round-trip; a flood of health checks
+# must not become a flood of Supabase calls. 5 s of staleness on
+# a liveness flag is harmless.
+HEALTH_CACHE_S = 5
+
+
+class _BadRequest(Exception):
+    """Malformed request framing (e.g. a non-numeric
+    Content-Length) — answer 400, not 500."""
+
+
+def _content_length(headers) -> int:
+    """Parse Content-Length, raising _BadRequest when it is
+    malformed or negative (a client error, not a server error)."""
+    raw = headers.get("Content-Length")
+    if raw is None:
+        return 0
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise _BadRequest(f"invalid Content-Length: {raw!r}") from exc
+    if value < 0:
+        raise _BadRequest(f"invalid Content-Length: {raw!r}")
+    return value
 
 
 class Gateway:
@@ -104,6 +140,10 @@ class Gateway:
         # (The name is kept so the Render env contract does not
         # change; in this build it is ONLY a client key.)
         self.master_key = config.litellm_master_key or ""
+        # Concurrency guard for /v1/chat/completions (see
+        # MAX_CONCURRENT_CHATS) and the /health ping cache.
+        self._chat_semaphore = threading.Semaphore(MAX_CONCURRENT_CHATS)
+        self._health_cache: tuple[float, bool] = (0.0, False)
 
     # -- central-key auth -------------------------------------------------
     def _bearer_token(self, headers) -> str:
@@ -213,7 +253,7 @@ def make_handler(gateway: Gateway):
             self._body_too_large = False
             if (self.headers.get("Transfer-Encoding") or "").lower() == "chunked":
                 return self._read_chunked_body()
-            length = int(self.headers.get("Content-Length") or 0)
+            length = _content_length(self.headers)
             return self.rfile.read(length) if length > 0 else b""
 
         def _read_chunked_body(self) -> bytes:
@@ -281,6 +321,14 @@ def make_handler(gateway: Gateway):
                     self._send_json(404, {"error": {"message": "not found", "code": 404}})
             except (BrokenPipeError, ConnectionResetError):
                 log.info("client disconnected during %s %s", method, path)
+            except _BadRequest as exc:
+                log.info("bad request on %s %s: %s", method, path, exc)
+                try:
+                    self._send_json(
+                        400, {"error": {"message": str(exc), "code": 400}}
+                    )
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
             except Exception:  # noqa: BLE001 — never crash the server on a request
                 log.exception("unhandled error on %s %s", method, path)
                 try:
@@ -293,10 +341,16 @@ def make_handler(gateway: Gateway):
                 )
 
         def _health(self) -> None:
-            try:
-                supabase_ok = gateway.supabase.ping()
-            except Exception:  # noqa: BLE001 — health must never 500
-                supabase_ok = False
+            now = time.monotonic()
+            cached_at, cached_ok = gateway._health_cache
+            if now - cached_at < HEALTH_CACHE_S:
+                supabase_ok = cached_ok
+            else:
+                try:
+                    supabase_ok = gateway.supabase.ping()
+                except Exception:  # noqa: BLE001 — health must never 500
+                    supabase_ok = False
+                gateway._health_cache = (now, supabase_ok)
             self._send_json(
                 200,
                 {
@@ -338,6 +392,25 @@ def make_handler(gateway: Gateway):
             self._send_bytes(status, headers, body)
 
         def _chat(self) -> None:
+            """Concurrency guard around _chat_inner: at most
+            MAX_CONCURRENT_CHATS in flight; the rest get an
+            immediate 503 + Retry-After instead of a thread and a
+            10 MB body buffer each (the OOM vector on the 512 MB
+            free tier)."""
+            if not gateway._chat_semaphore.acquire(blocking=False):
+                self.close_connection = True
+                self._send_json(
+                    503,
+                    {"error": {"message": "gateway busy, retry shortly", "code": 503}},
+                    extra={"Retry-After": "5"},
+                )
+                return
+            try:
+                self._chat_inner()
+            finally:
+                gateway._chat_semaphore.release()
+
+        def _chat_inner(self) -> None:
             # Read the body BEFORE the auth check. Responding to a
             # POST without consuming its body leaves the bytes in the
             # socket, and the host's reverse proxy then hangs waiting
@@ -345,7 +418,7 @@ def make_handler(gateway: Gateway):
             # Render: an unauthenticated POST timed out after 30 s
             # instead of returning 401. A body over the cap is
             # rejected unread (413) and the connection is closed.
-            length = int(self.headers.get("Content-Length") or 0)
+            length = _content_length(self.headers)
             if length > MAX_BODY_BYTES:
                 self.close_connection = True
                 self._send_json(
