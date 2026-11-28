@@ -1,0 +1,138 @@
+# lite-llm — LiteLLM Proxy configuration (initial scaffold)
+#
+# Engine: LiteLLM Proxy, STORE_MODEL_IN_DB=true so models/credentials
+# live in Supabase and the admin panel can add/rotate keys with no
+# restart. All upstream keys come from environment variables ONLY —
+# never put a real key in this file or in git.
+#
+# ROUTING SHAPE (from the 9Router reverse-engineering, see
+# docs/fallback-design.md): two nested loops.
+#   Outer loop — "combos": the ordered fallback chain below.
+#   Inner loop — per-provider keys: all keys for ONE provider are tried
+#   before the chain advances to the next provider.
+# Key selection is FILL-FIRST (sequential drain), not round-robin:
+# OpenRouter key 1 absorbs everything until it locks, then key 2, then
+# key 3. That is normal behaviour, not an error — see docs/fallback-design.md.
+#
+# Fallback order (free-first, $0 spend by default):
+#   OpenRouter key 1 (own) -> key 2 (friend 1) -> key 3 (friend 2)
+#   -> NVIDIA NIM -> Gemini Flash/Lite -> custom provider
+#   -> Grok (PAID, disabled by default, last resort only)
+#
+# SECURITY (LiteLLM 2026 record: poisoned PyPI packages 1.82.7/1.82.8,
+# CVE-2026-114612, Oct 2026 unauthenticated file-read incl. master key):
+# pin an exact LiteLLM version + image digest in the Dockerfile and
+# never use :latest. Set LITELLM_SALT_KEY before the first DB write;
+# it cannot be changed afterwards.
+
+model_list:
+  # --- Logical model: clients always ask for "chat" and never name a provider.
+  # Its first deployment is OpenRouter key 1; the fallbacks list below
+  # carries the rest of the chain in order.
+  - model_name: chat
+    litellm_params:
+      model: openrouter/nvidia/nemotron-3-ultra-550b-a55b:free
+      api_key: os.environ/OPENROUTER_API_KEY_1
+    model_info:
+      id: or-1
+
+  # --- OpenRouter key 2 (friend 1) — same free model, second account.
+  - model_name: or-2
+    litellm_params:
+      model: openrouter/nvidia/nemotron-3-ultra-550b-a55b:free
+      api_key: os.environ/OPENROUTER_API_KEY_2
+    model_info:
+      id: or-2
+
+  # --- OpenRouter key 3 (friend 2) — same free model, third account.
+  - model_name: or-3
+    litellm_params:
+      model: openrouter/nvidia/nemotron-3-ultra-550b-a55b:free
+      api_key: os.environ/OPENROUTER_API_KEY_3
+    model_info:
+      id: or-3
+
+  # --- NVIDIA NIM — the strongest free leg: 40 req/min, no published daily cap.
+  # Model verified working on this key: meta/llama-3.2-90b-vision-instruct.
+  # (Also verified: nvidia/nemotron-3.5-lightning-30b-a3b.)
+  - model_name: nvidia
+    litellm_params:
+      model: nvidia_nim/meta/llama-3.2-90b-vision-instruct
+      api_key: os.environ/NVIDIA_API_KEY
+    model_info:
+      id: nvidia
+
+  # --- Gemini Flash — small free quota (~20 req/day in recent reports,
+  # verify live in AI Studio). Reset is midnight Pacific, not UTC.
+  - model_name: gemini
+    litellm_params:
+      model: gemini/gemini-2.5-flash
+      api_key: os.environ/GEMINI_API_KEY
+    model_info:
+      id: gemini
+
+  # --- Custom provider (Antigravity-style "custom API") — DISABLED BY DEFAULT.
+  # Uncomment to enable after the admin adds a provider in the panel
+  # (name + base URL + key). The base URL must end in /v1; LiteLLM
+  # appends /chat/completions itself. Model ID is whatever the provider
+  # reports via GET {base_url}/models.
+  # - model_name: custom
+  #   litellm_params:
+  #     model: openai/<model-id-as-reported-by-the-provider>
+  #     api_base: os.environ/CUSTOM_PROVIDER_BASE_URL
+  #     api_key: os.environ/CUSTOM_PROVIDER_API_KEY
+  #   model_info:
+  #     id: custom
+
+  # --- Grok (xAI) — PAID ONLY, DISABLED BY DEFAULT.
+  # xAI has NO free tier: a key with $0 prepaid credits is rejected.
+  # Enable only after checking the xAI console balance AND turning on
+  # the admin panel's "paid fallback" toggle + daily spend cap.
+  # - model_name: grok
+  #   litellm_params:
+  #     model: xai/grok-4.3
+  #     api_key: os.environ/XAI_API_KEY
+  #   model_info:
+  #     id: grok
+
+general_settings:
+  # Database (Supabase session pooler) — holds models, credentials,
+  # virtual keys and spend logs. Required for the admin UI to manage
+  # models/keys with no restart.
+  store_model_in_db: true
+  master_key: os.environ/LITELLM_MASTER_KEY
+  database_url: os.environ/DATABASE_URL
+  # Drop parameters a provider doesn't support — the fallback chain
+  # spans providers with different context windows / tool support.
+  drop_params: true
+
+router_settings:
+  # At most 1 attempt per deployment, then move to the next in the chain.
+  num_retries: 1
+  # Per-request timeout (seconds). NVIDIA's own timeout is 90 s; 120 s
+  # leaves headroom for slow free-tier responses.
+  timeout: 120
+  # A deployment that fails is cooled for 60 s and silently re-admitted.
+  # NOTE: this is LiteLLM's single fixed cooldown. The full 9Router
+  # error table (429 exponential backoff 2 s -> 5 min cap, 401/402/403/404
+  # fixed 2 min, request-scoped 4xx NEVER cools the key) is enforced by
+  # the router wrapper — see docs/fallback-design.md. Do not rely on
+  # cooldown_time alone for correct behaviour.
+  allowed_fails: 1
+  cooldown_time: 60
+  # Fallback chain for the logical "chat" model, in order.
+  # "custom" and "grok" are commented out to match the disabled
+  # deployments above — uncomment them together with the deployment.
+  fallbacks:
+    - chat: [or-2, or-3, nvidia, gemini]
+    # - chat: [or-2, or-3, nvidia, gemini, custom, grok]
+    - or-2: [or-3, nvidia, gemini]
+    - or-3: [nvidia, gemini]
+    - nvidia: [gemini]
+    - gemini: []
+
+litellm_settings:
+  drop_params: true
+  # Never log prompt/response bodies by default (friends' prompts flow
+  # through this server). Spend/count logs stay on.
+  # success_callback: []  # add e.g. ["langfuse"] only if you run it
