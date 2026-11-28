@@ -34,25 +34,46 @@ BASE_ENV = [
 class FakeRenderTransport:
     """In-memory stand-in for the Render env-vars API.
 
-    GET returns the Render shape [{"envVar": {...}, "cursor"}];
-    PUT replaces the whole list (exactly what the real API does).
-    fail_on="GET"/"PUT" raises RenderSyncError on that method.
-    Every call is recorded in .calls as (method, path, body).
+    GET returns the Render shape [{"envVar": {...}, "cursor"}] in
+    pages of ``page_size`` (None = one page); every item on page N
+    carries the cursor for page N+1, and a cursor past the last
+    page returns [] — the real API's contract, which list_env()
+    follows. PUT replaces the whole list (exactly what the real
+    API does). fail_on="GET"/"PUT" raises RenderSyncError on that
+    method. Every call is recorded in .calls as (method, path, body).
     """
 
-    def __init__(self, variables=None, fail_on=None):
+    def __init__(self, variables=None, fail_on=None, page_size=None):
         self.variables = [dict(v) for v in (variables or [])]
         self.calls: list = []
         self.fail_on = fail_on
+        self.page_size = page_size
 
     def __call__(self, method, path, body=None):
         self.calls.append((method, path, body))
         if method == self.fail_on:
             raise RenderSyncError(f"Render API {method} {path} -> HTTP 500")
         if method == "GET":
+            import urllib.parse
+
+            query = urllib.parse.parse_qs(urllib.parse.urlparse(path).query)
+            cursor = (query.get("cursor") or [None])[0]
+            size = self.page_size or len(self.variables) or 1
+            if cursor is None:
+                page_index = 0
+            elif cursor.startswith("page-"):
+                try:
+                    page_index = int(cursor[5:]) - 1
+                except ValueError:
+                    return []
+            else:
+                return []
+            start = page_index * size
+            page = self.variables[start : start + size]
+            next_cursor = f"page-{page_index + 2}"
             return [
-                {"envVar": {"key": v["key"], "value": v["value"]}, "cursor": "c"}
-                for v in self.variables
+                {"envVar": {"key": v["key"], "value": v["value"]}, "cursor": next_cursor}
+                for v in page
             ]
         if method == "PUT":
             self.variables = [dict(v) for v in body]
@@ -172,6 +193,54 @@ class TestSyncAdd(unittest.TestCase):
         result = _sync(transport).sync_add("custom", "some-key")
         self.assertEqual(result["status"], "skipped")
         self.assertEqual(transport.calls, [])
+
+
+class TestListEnvPagination(unittest.TestCase):
+    def test_follows_cursors_to_the_last_page(self):
+        """The regression that matters: list_env() must return the
+        WHOLE list even when Render paginates it — a partial list
+        fed into the merged PUT would silently drop vars (the
+        LITELLM_MASTER_KEY wipe)."""
+        env = BASE_ENV + [
+            {"key": "EXTRA_A", "value": "a"},
+            {"key": "EXTRA_B", "value": "b"},
+            {"key": "EXTRA_C", "value": "c"},
+        ]
+        transport = FakeRenderTransport(env, page_size=2)
+        sync = _sync(transport)
+        self.assertEqual(
+            [v["key"] for v in sync.list_env()],
+            [v["key"] for v in env],
+        )
+        # And a sync_add built on it PUTs every var, not one page.
+        result = sync.sync_add("openrouter", "sk-or-third-3333")
+        self.assertEqual(result["status"], "ok")
+        sent = transport.puts()[0][2]
+        self.assertEqual(
+            {v["key"] for v in sent},
+            {v["key"] for v in env} | {"OPENROUTER_API_KEY_3"},
+        )
+
+    def test_repeated_page_never_duplicates_vars(self):
+        """A cursor that loops back to a page already seen must
+        not duplicate vars into the merged PUT."""
+
+        class LoopingTransport(FakeRenderTransport):
+            def __call__(self, method, path, body=None):
+                if method == "GET":
+                    self.calls.append((method, path, body))
+                    return [
+                        {"envVar": {"key": v["key"], "value": v["value"]},
+                         "cursor": "loop"}
+                        for v in self.variables
+                    ]
+                return super().__call__(method, path, body)
+
+        transport = LoopingTransport(BASE_ENV)
+        self.assertEqual(
+            [v["key"] for v in _sync(transport).list_env()],
+            [v["key"] for v in BASE_ENV],
+        )
 
 
 class TestSyncDelete(unittest.TestCase):
