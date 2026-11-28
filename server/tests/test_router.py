@@ -94,9 +94,12 @@ class TestFallback(unittest.TestCase):
         self.assertEqual(locks[0]["backoff_level"], 1)
         self.assertEqual(store.get_key(k1["id"])["backoff_level"], 1)
         # The failure was recorded as a fallback event.
-        from datetime import date as _date
+        from datetime import UTC, datetime
 
-        self.assertEqual(store.fallback_events_on_day(_date.today()), 1)
+        # UTC day, like the router: local date.today() runs a day
+        # ahead of UTC between 00:00–05:30 IST and counts the
+        # wrong day.
+        self.assertEqual(store.fallback_events_on_day(datetime.now(UTC).date()), 1)
 
     def test_empty_200_json_falls_back_and_locks(self):
         store, fake = seeded_store(), FakeUpstream()
@@ -155,9 +158,9 @@ class TestFallback(unittest.TestCase):
         store, fake = seeded_store(), FakeUpstream()
         k1, k2, _, _ = _three_keys(store)
         # Burn key 1's 50/day in the ledger (dated today, UTC).
-        from datetime import date as _date
+        from datetime import UTC, datetime
 
-        today = _date.today().isoformat()
+        today = datetime.now(UTC).date().isoformat()
         for _ in range(50):
             store.record_usage({
                 "created_at": today + "T10:00:00+00:00",

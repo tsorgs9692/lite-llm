@@ -28,10 +28,14 @@
 //
 // Auth: Supabase Auth via the GoTrue REST API directly (no JS SDK).
 //   POST {supabaseUrl}/auth/v1/token?grant_type=password
-// The access token lives in MEMORY ONLY (never localStorage) and is
-// sent as Authorization: Bearer on every /api/admin/* call. The
-// backend verifies the JWT and checks the `admins` table — a valid
-// login that is not the admin gets 403.
+// The session (access + refresh token) lives in sessionStorage:
+// a refresh keeps the user signed in, closing the tab signs out.
+// It is never localStorage (which would persist across sessions).
+// The access token is sent as Authorization: Bearer on every
+// /api/admin/* call; a 401 refreshes it once via the refresh
+// token, then falls back to the login screen. The backend verifies
+// the JWT and checks the `admins` table — a valid login that is
+// not the admin gets 403.
 // Supabase URL + anon key come from GET {gateway}/api/admin/config
 // (public, anon key only) unless set in config.js.
 // Keys are NEVER fetched to this page: the backend returns only
@@ -44,7 +48,32 @@
   var API = (cfg.apiBaseUrl || "").replace(/\/$/, "") || "";
   var SB_URL = (cfg.supabaseUrl || "").replace(/\/$/, "");
   var SB_ANON = cfg.supabaseAnonKey || "";
-  var token = null; // in-memory only
+  var token = null; // access token (also persisted, see SESSION_KEY)
+  var refreshToken = null;
+  var tokenExpiresAt = 0; // epoch ms
+  var refreshingToken = null; // in-flight refresh promise, shared
+  // Session: the Supabase JWT pair lives in sessionStorage — a
+  // refresh keeps the user signed in, closing the tab signs out.
+  // Never localStorage (that would persist across sessions).
+  var SESSION_KEY = "lite-llm-admin-session";
+  function saveSession() {
+    try {
+      if (token) {
+        sessionStorage.setItem(SESSION_KEY, JSON.stringify({
+          access_token: token, refresh_token: refreshToken,
+          expires_at: tokenExpiresAt, email: email,
+        }));
+      } else {
+        sessionStorage.removeItem(SESSION_KEY);
+      }
+    } catch (err) { /* private mode: stay in-memory only */ }
+  }
+  function loadSession() {
+    try {
+      var raw = sessionStorage.getItem(SESSION_KEY);
+      return raw ? JSON.parse(raw) : null;
+    } catch (err) { return null; }
+  }
   var email = "";
   var pollTimer = null;
   var countdownTimer = null;
@@ -102,11 +131,43 @@
     el.className = "pill " + kind;
   }
 
-  async function api(path, opts) {
+  // Exchange the stored refresh token for a fresh access token
+  // (GoTrue rotates the refresh token — save the new pair).
+  // Returns true on success. Concurrent callers share one request.
+  async function refreshAccessToken() {
+    if (!refreshToken) return false;
+    if (refreshingToken) return refreshingToken;
+    refreshingToken = (async function () {
+      try {
+        var res = await fetch(SB_URL + "/auth/v1/token?grant_type=refresh_token", {
+          method: "POST",
+          headers: { "apikey": SB_ANON, "Content-Type": "application/json" },
+          body: JSON.stringify({ refresh_token: refreshToken }),
+        });
+        var data = await res.json().catch(function () { return {}; });
+        if (!res.ok || !data.access_token) return false;
+        token = data.access_token;
+        if (data.refresh_token) refreshToken = data.refresh_token;
+        tokenExpiresAt = Date.now() + ((data.expires_in || 3600) * 1000);
+        saveSession();
+        return true;
+      } catch (err) { return false; }
+    })();
+    try { return await refreshingToken; } finally { refreshingToken = null; }
+  }
+
+  async function api(path, opts, _retried) {
     opts = opts || {};
     opts.headers = Object.assign({ "Content-Type": "application/json" }, opts.headers || {});
     if (token) opts.headers["Authorization"] = "Bearer " + token;
     var res = await fetch(API + path, opts);
+    if (res.status === 401 && token && !_retried) {
+      // Token expired mid-session: refresh once and retry; if the
+      // refresh fails the session is dead — back to the login screen.
+      if (await refreshAccessToken()) return api(path, opts, true);
+      signOut();
+      throw new Error("session expired — please sign in again");
+    }
     var body = await res.json().catch(function () { return {}; });
     if (!res.ok) throw new Error((body.error && body.error.message) || ("HTTP " + res.status));
     return body;
@@ -189,18 +250,11 @@
       var data = await res.json();
       if (!res.ok) throw new Error(data.error_description || data.msg || ("HTTP " + res.status));
       token = data.access_token;
+      refreshToken = data.refresh_token || null;
+      tokenExpiresAt = Date.now() + ((data.expires_in || 3600) * 1000);
       email = em;
-      $("admin-email").textContent = "Signed in as " + email;
-      show($("view-login"), false);
-      show($("sidebar"), true);
-      show($("topbar"), true);
-      show($("views"), true);
-      if (location.hash !== "#/overview") location.hash = "#/overview";
-      showRoute("overview");
-      loadAll(); // auto-fetch immediately after login
-      pollTimer = setInterval(loadAll, 10000); // auto-refresh every 10 s
-      countdownTimer = setInterval(updateResetCountdown, 1000);
-      updateResetCountdown();
+      saveSession();
+      enterApp();
     } catch (err) {
       $("login-error").textContent = "Sign-in failed: " + err.message;
     } finally {
@@ -209,8 +263,28 @@
     }
   });
 
-  $("signout-btn").addEventListener("click", function () {
+  // --- entering / leaving the app (shared by login + session restore) ---
+  function enterApp() {
+    $("admin-email").textContent = "Signed in as " + email;
+    show($("view-login"), false);
+    show($("sidebar"), true);
+    show($("topbar"), true);
+    show($("views"), true);
+    if (location.hash !== "#/overview") location.hash = "#/overview";
+    showRoute("overview");
+    loadAll(); // auto-fetch immediately after login
+    if (pollTimer) clearInterval(pollTimer);
+    if (countdownTimer) clearInterval(countdownTimer);
+    pollTimer = setInterval(loadAll, 10000); // auto-refresh every 10 s
+    countdownTimer = setInterval(updateResetCountdown, 1000);
+    updateResetCountdown();
+  }
+
+  function signOut() {
     token = null;
+    refreshToken = null;
+    tokenExpiresAt = 0;
+    saveSession();
     if (pollTimer) clearInterval(pollTimer);
     if (countdownTimer) clearInterval(countdownTimer);
     pollTimer = countdownTimer = null;
@@ -220,7 +294,9 @@
     show($("view-login"), true);
     $("login-password").value = "";
     banner("");
-  });
+  }
+
+  $("signout-btn").addEventListener("click", function () { signOut(); });
 
   // --- auto-fetch: overview + health on every poll ---
   // Parallel (was: health, then overview, sequential) and skipped
@@ -929,6 +1005,29 @@
     var el = $("ov-reset");
     if (el) el.textContent = h + "h " + String(m).padStart(2, "0") + "m " + String(s).padStart(2, "0") + "s";
   }
+
+  // --- restore the session after a refresh (sessionStorage) ---
+  // A valid saved token enters the app directly; an expired one
+  // is refreshed once via the refresh token; anything else shows
+  // the login screen as before.
+  (async function restoreSession() {
+    var saved = loadSession();
+    if (!saved || !saved.access_token) return;
+    if (!(await loadPublicConfig())) return;
+    token = saved.access_token;
+    refreshToken = saved.refresh_token || null;
+    tokenExpiresAt = saved.expires_at || 0;
+    email = saved.email || "";
+    if (tokenExpiresAt && Date.now() > tokenExpiresAt - 60000) {
+      if (!refreshToken || !(await refreshAccessToken())) {
+        token = null;
+        refreshToken = null;
+        saveSession();
+        return;
+      }
+    }
+    enterApp();
+  })();
 
   updateResetCountdown();
 })();

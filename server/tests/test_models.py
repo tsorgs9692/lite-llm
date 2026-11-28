@@ -93,10 +93,21 @@ class TestModelsList(unittest.TestCase):
         row = store.list_keys(active_only=False)[0]
         store.update_key(row["id"], {"is_active": False})
         ids = [m["id"] for m in build_models_list(store)]
-        # The chat combo still lists its step (the combo is what it
-        # is), but no per-key extras appear for the disabled key.
-        self.assertIn(FLASH, ids)  # from the chat combo steps
-        self.assertEqual(ids.count(FLASH), 1)
+        # The only key is disabled, so nothing is requestable —
+        # not even the chat combo's Gemini step.
+        self.assertEqual(ids, [])
+
+    def test_combo_steps_without_installed_key_do_not_appear(self):
+        # Only OpenRouter keys installed: the chat combo's NVIDIA
+        # and Gemini steps must not appear — a client picking them
+        # would always get 503 "all fallbacks exhausted".
+        store = seeded_store()
+        add_key_row(store, provider="openrouter", deployment="or-1",
+                    model="nvidia/nemotron-3-ultra-550b-a55b:free", priority=1)
+        ids = [m["id"] for m in build_models_list(store)]
+        self.assertEqual(ids, [CHAT, NEMOTRON])
+        self.assertNotIn(LLAMA, ids)
+        self.assertNotIn(FLASH, ids)
 
     def test_no_chat_combo_still_lists_key_models(self):
         store = seeded_store()
@@ -108,11 +119,14 @@ class TestModelsList(unittest.TestCase):
 
     def test_other_combos_come_after_and_sorted(self):
         store = seeded_store()
+        add_key_row(store, provider="openrouter", deployment="or-1",
+                    model="nvidia/nemotron-3-ultra-550b-a55b:free", priority=1)
         store.upsert_combo({"name": "zebra", "steps": ["gemini/gemini-2.5-flash"], "strategy": "fallback"})
         store.upsert_combo({"name": "alpha", "steps": ["openrouter/nvidia/nemotron-3-ultra-550b-a55b:free"], "strategy": "fallback"})
         ids = [m["id"] for m in build_models_list(store)]
-        self.assertEqual(ids[-2:], ["alpha", "zebra"])
-        self.assertEqual(ids[0], CHAT)
+        # "zebra" needs a Gemini key — none installed, so it is not
+        # listed; "alpha" only needs OpenRouter, so it is.
+        self.assertEqual(ids, [CHAT, NEMOTRON, "alpha"])
 
 
 if __name__ == "__main__":

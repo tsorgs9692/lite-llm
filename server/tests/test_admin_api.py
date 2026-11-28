@@ -243,12 +243,15 @@ class TestAdminCombosSettings(unittest.TestCase):
         self.assertEqual(body["cleared"], 1)
 
     def test_usage_summary(self):
-        from datetime import date as _date
+        from datetime import UTC, datetime
 
         api, store = _api()
         row = add_key_row(store, provider="openrouter", deployment="or-1",
                           model="m", priority=1)
-        today = _date.today().isoformat()
+        # UTC day, like the router: local date.today() runs a day
+        # ahead of UTC between 00:00–05:30 IST and counts the
+        # wrong day.
+        today = datetime.now(UTC).date().isoformat()
         store.record_usage({
             "created_at": today + "T10:00:00+00:00",
             "provider": "openrouter", "model": "m",

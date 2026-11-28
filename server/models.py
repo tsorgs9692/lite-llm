@@ -14,7 +14,12 @@ list now contains only ids a client can actually send:
   1. the default combo ``chat`` first, then its steps in fallback
      order — OpenRouter free Nemotron, then NVIDIA free Llama,
      then Gemini free Flash. ``chat`` runs the whole chain; each
-     step is a one-step pick on one provider.
+     step is a one-step pick on one provider. A step is listed
+     only when its provider has an active key installed, and
+     ``chat`` itself only when at least one step can serve —
+     otherwise a client would pick a model that always 503s
+     ("all fallbacks exhausted"). The same rule applies to any
+     other combo name.
   2. every other requestable model, grouped by provider in the
      same provider order as the chain, then alphabetically:
      each active key's own ``provider/model`` plus its verified
@@ -45,11 +50,20 @@ def build_models_list(store) -> list[dict]:
     default = combos.get("chat")
     steps = list((default or {}).get("steps") or [])
 
-    # 1. The chain, then its steps in fallback order.
-    if default:
+    # Installed providers: only these can serve a request. A combo
+    # step for a provider with no active key is never requestable —
+    # listing it lets a client pick a model that always 503s.
+    installed = {str(k.get("provider") or "") for k in store.list_keys(active_only=True)}
+
+    def step_usable(step: str) -> bool:
+        return str(step).partition("/")[0] in installed
+
+    # 1. The chain, then its usable steps in fallback order.
+    if default and any(step_usable(s) for s in steps):
         add(default["name"])
         for step in steps:
-            add(str(step))
+            if step_usable(step):
+                add(str(step))
 
     # 2. Per-key models + verified discovered extras, grouped by
     # provider in chain order (then alphabetical), keys by priority.
@@ -73,8 +87,12 @@ def build_models_list(store) -> list[dict]:
                 if isinstance(discovered, str) and discovered:
                     add(f"{provider}/{discovered}")
 
-    # 3. Any other combos, sorted.
+    # 3. Any other combo, sorted — only when at least one of its
+    # steps has an installed provider.
     for name in sorted(combos):
-        if name != "chat":
+        if name == "chat":
+            continue
+        other_steps = list((combos[name] or {}).get("steps") or [])
+        if any(step_usable(s) for s in other_steps):
             add(name)
     return models
