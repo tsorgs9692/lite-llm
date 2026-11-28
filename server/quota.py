@@ -2,7 +2,7 @@
 
 No upstream exposes a quota/reset API (9Router learns quota only
 from 429s), so the panel shows counters we compute ourselves from
-usage_ledger / usage_history. Never sum keys into one pool: each
+usage_history (one row per request). Never sum keys into one pool: each
 account's limit is its own (OpenRouter: 50/day per account).
 
 Reset clocks (display only — the counters are keyed by UTC date,
