@@ -41,12 +41,15 @@ memory does not survive either.
 ```
 ┌─────────────────────────────────────────────────────────────────┐
 │  gateway.py  — front door (ThreadingHTTPServer on $PORT)        │
-│    /health · /api/admin/* · POST /v1/chat/completions           │
+│    /health · GET /api/admin/config (public, anon key only) ·     │
+│    /api/admin/* · POST /v1/chat/completions                     │
 │    GET /v1/models · 404 JSON (everything else)                  │
 ├─────────────────────────────────────────────────────────────────┤
 │  admin_api.py — thin admin backend (/api/admin/*)               │
 │    Auth: GoTrue JWT verify + admins table. Plaintext keys are   │
-│    never returned (key_last4 only).                             │
+│    never returned (key_last4 only). New read-only routes:       │
+│    GET /providers, /locks, /database (row counts + recent rows, │
+│    encrypted_key stripped).                                     │
 ├───────────────────────────┬─────────────────────────────────────┤
 │  router.py — fallback     │  providers.py — provider registry │
 │  engine (two nested loops)│  (data, not branches): base_url,  │

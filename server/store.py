@@ -160,6 +160,19 @@ class Store:
     def list_admins(self) -> list[dict]:
         raise NotImplementedError
 
+    # -- read-only database browser (admin panel) -------------------
+    # The panel's Database section lists row counts + recent rows
+    # for the 8 real tables. Only tables in admin_api._DB_TABLES
+    # are ever requested; anything else is rejected there.
+    def count_rows(self, table: str) -> int:
+        raise NotImplementedError
+
+    def recent_rows(self, table: str, limit: int, order: str) -> list[dict]:
+        """Most recent rows, newest first. ``order`` is 'column.asc'
+        or 'column.desc'. Never returns encrypted_key values — the
+        admin API strips them before the panel sees a row."""
+        raise NotImplementedError
+
 
 # ---------------------------------------------------------------------------
 # Supabase implementation
@@ -461,6 +474,15 @@ class SupabaseStore(Store):
     def list_admins(self):
         return self._wrap(lambda: self.client.select("admins", order="email.asc"))
 
+    # -- read-only database browser (admin panel) -------------------
+    def count_rows(self, table):
+        return self._wrap(lambda: self.client.count(table))
+
+    def recent_rows(self, table, limit, order):
+        return self._wrap(
+            lambda: self.client.select(table, order=order, limit=limit)
+        )
+
 
 # ---------------------------------------------------------------------------
 # In-memory implementation (tests + local dev without Supabase)
@@ -632,3 +654,42 @@ class MemoryStore(Store):
 
     def list_admins(self):
         return [dict(v) for v in sorted(self.admins.values(), key=lambda r: r.get("email", ""))]
+
+    # -- read-only database browser (admin panel) -------------------
+    _DB_TABLE_SOURCES = {
+        "provider_keys": "keys",
+        "model_locks": "locks",
+        "usage_history": "history",
+        "usage_ledger": "ledger",
+        "combos": "combos",
+        "admin_settings": "settings",
+        "providers": "providers",
+        "admins": "admins",
+    }
+
+    def _db_rows(self, table):
+        source = self._DB_TABLE_SOURCES[table]
+        if source == "keys":
+            return [dict(v) for v in self.keys.values()]
+        if source == "locks":
+            return [dict(v) for v in self.locks.values()]
+        if source == "history":
+            return [dict(v) for v in self.history]
+        if source == "ledger":
+            return [dict(v) for v in self.ledger.values()]
+        if source == "combos":
+            return [dict(v) for v in self.combos.values()]
+        if source == "settings":
+            return [{"key": k, "value": v} for k, v in self.settings.items()]
+        if source == "providers":
+            return [dict(v) for v in self.providers.values()]
+        return [dict(v) for v in self.admins.values()]
+
+    def count_rows(self, table):
+        return len(self._db_rows(table))
+
+    def recent_rows(self, table, limit, order):
+        column, _, direction = order.partition(".")
+        rows = self._db_rows(table)
+        rows.sort(key=lambda r: str(r.get(column, "")), reverse=(direction == "desc"))
+        return rows[:limit]

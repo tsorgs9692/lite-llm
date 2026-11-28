@@ -246,5 +246,86 @@ class TestAdminCombosSettings(unittest.TestCase):
         self.assertEqual(body["by_provider"]["openrouter"]["requests"], 1)
 
 
+class TestAdminProvidersLocks(unittest.TestCase):
+    def test_providers_lists_seeded_providers(self):
+        api, store = _api()
+        store.upsert_provider({
+            "id": "openrouter", "display_name": "OpenRouter",
+            "base_url": "https://openrouter.ai/api/v1", "auth_header": "bearer",
+            "default_model": "nvidia/nemotron-3-ultra-550b-a55b:free",
+            "litellm_prefix": "openrouter/", "daily_limit": 50,
+            "reset_clock": "utc-midnight", "category": "freeTier",
+            "is_active": True,
+        })
+        status, body = _call(api, "GET", "/api/admin/providers", headers=AUTH)
+        self.assertEqual(status, 200)
+        self.assertEqual(len(body["providers"]), 1)
+        self.assertEqual(body["providers"][0]["default_model"],
+                         "nvidia/nemotron-3-ultra-550b-a55b:free")
+        self.assertEqual(body["providers"][0]["category"], "freeTier")
+
+    def test_locks_lists_active_locks(self):
+        api, store = _api()
+        row = add_key_row(store, provider="openrouter", deployment="or-1",
+                          model="m", priority=1)
+        store.upsert_lock({
+            "provider": "openrouter", "model": "m", "provider_key_id": row["id"],
+            "locked_until": "2999-01-01T00:00:00+00:00", "backoff_level": 2,
+            "reason": "429 rate limit",
+        })
+        status, body = _call(api, "GET", "/api/admin/locks", headers=AUTH)
+        self.assertEqual(status, 200)
+        self.assertEqual(len(body["locks"]), 1)
+        self.assertEqual(body["locks"][0]["reason"], "429 rate limit")
+
+    def test_providers_and_locks_require_admin(self):
+        api, _ = _api()
+        for path in ("/api/admin/providers", "/api/admin/locks"):
+            status, _ = _call(api, "GET", path)
+            self.assertEqual(status, 401)
+
+
+class TestAdminDatabase(unittest.TestCase):
+    def test_database_lists_all_eight_real_tables(self):
+        api, store = _api()
+        row = add_key_row(store, provider="openrouter", deployment="or-1",
+                          model="nvidia/nemotron-3-ultra-550b-a55b:free", priority=1)
+        status, body = _call(api, "GET", "/api/admin/database", headers=AUTH)
+        self.assertEqual(status, 200)
+        names = [t["name"] for t in body["tables"]]
+        self.assertEqual(names, [
+            "provider_keys", "model_locks", "usage_history", "usage_ledger",
+            "combos", "admin_settings", "providers", "admins",
+        ])
+        self.assertNotIn("gw_models", names)
+        self.assertNotIn("gw_api_keys", names)
+        by_name = {t["name"]: t for t in body["tables"]}
+        self.assertEqual(by_name["provider_keys"]["count"], 1)
+        self.assertEqual(by_name["combos"]["count"], 1)  # seeded 'chat'
+        self.assertEqual(by_name["admins"]["count"], 1)
+        for table in body["tables"]:
+            self.assertIn("description", table)
+            self.assertIn("columns", table)
+            self.assertIn("rows", table)
+
+    def test_database_never_exposes_encrypted_key(self):
+        api, store = _api()
+        add_key_row(store, provider="openrouter", deployment="or-1",
+                    model="m", priority=1)
+        status, body = _call(api, "GET", "/api/admin/database", headers=AUTH)
+        self.assertEqual(status, 200)
+        keys_table = next(t for t in body["tables"] if t["name"] == "provider_keys")
+        self.assertEqual(len(keys_table["rows"]), 1)
+        row = keys_table["rows"][0]
+        self.assertNotIn("encrypted_key", row)
+        self.assertNotIn("encrypted_key", keys_table["columns"])
+        self.assertIn("key_last4", row)
+
+    def test_database_requires_admin(self):
+        api, _ = _api()
+        status, _ = _call(api, "GET", "/api/admin/database")
+        self.assertEqual(status, 401)
+
+
 if __name__ == "__main__":
     unittest.main()

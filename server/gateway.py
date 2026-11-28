@@ -7,7 +7,16 @@ proxy alone idled over the 512 MB free tier). Routing:
 
   GET  /health                  gateway health (always 200; the
                                 JSON reports Supabase reachability)
-  /api/admin/*                  thin admin backend (in-process)
+  GET  /api/admin/config        PUBLIC: the two values the admin
+                                panel needs to sign in (Supabase
+                                project URL + anon key). The anon
+                                key is public by design — it can
+                                only authenticate; RLS denies it
+                                every gateway table. No secrets
+                                are returned here, ever.
+  /api/admin/*                  thin admin backend (in-process,
+                                Supabase-JWT admin auth on every
+                                call except /api/admin/config)
   POST /v1/chat/completions     router wrapper (two nested loops)
   GET  /v1/models               store-derived list: deployment
                                 names of active keys + combo names
@@ -223,6 +232,8 @@ def make_handler(gateway: Gateway):
             try:
                 if path == "/health":
                     self._health()
+                elif path == "/api/admin/config" and method == "GET":
+                    self._public_config()
                 elif path.startswith("/api/admin/"):
                     self._admin(method, path, query)
                 elif path == "/v1/chat/completions" and method == "POST":
@@ -256,6 +267,27 @@ def make_handler(gateway: Gateway):
                     "supabase": supabase_ok,
                 },
             )
+
+        def _public_config(self) -> None:
+            """Unauthenticated: the two PUBLIC values the admin panel
+            needs before it can sign in — the Supabase project URL
+            and the anon key. The anon key is public by design (it
+            ships inside every Supabase client app); it can only
+            authenticate, and RLS denies it all gateway tables.
+            No secret is ever returned here: no service-role key,
+            no encryption key, no master key."""
+            cors = self._cors_headers(self.headers.get("Origin"))
+            payload = {
+                "supabase_url": config.supabase_url or "",
+                "supabase_anon_key": config.supabase_anon_key or "",
+            }
+            body = json.dumps(payload).encode("utf-8")
+            headers = {
+                "Content-Type": "application/json",
+                "Content-Length": str(len(body)),
+            }
+            headers.update(cors)
+            self._send_bytes(200, headers, body)
 
         def _admin(self, method: str, path: str, query: dict) -> None:
             cors = self._cors_headers(self.headers.get("Origin"))

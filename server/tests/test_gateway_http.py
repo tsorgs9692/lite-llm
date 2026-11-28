@@ -101,6 +101,19 @@ class TestGatewayHttp(unittest.TestCase):
         )
         self.assertEqual(status, 404)
 
+    def test_public_config_returns_only_public_values(self):
+        # The admin panel fetches this before login so it can reach
+        # GoTrue without baked-in config. It must never return a
+        # secret: no service-role key, no encryption key, no master key.
+        status, raw = _request(self.port, "GET", "/api/admin/config", timeout=5)
+        self.assertEqual(status, 200)
+        body = json.loads(raw.decode("utf-8"))
+        self.assertIn("supabase_url", body)
+        self.assertIn("supabase_anon_key", body)
+        self.assertNotIn("service_role", json.dumps(body))
+        self.assertNotIn("master", json.dumps(body).lower())
+        self.assertNotIn("encryption", json.dumps(body).lower())
+
 
 if __name__ == "__main__":
     unittest.main()

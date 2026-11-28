@@ -12,13 +12,22 @@ client --(1 central key)--> lite-llm --> OpenRouter key 1 / 2 / 3
 ```
 
 Clients ask for a logical model (`chat`) and never learn which provider
-served the request. The admin panel (private, email + password) shows
-per-key usage, fallback events and quota — and lets the admin add keys
-and custom providers with no restart.
+served the request. The admin panel (private, email + password) is a
+single static page: login first, then Overview with keys at a glance
+(how many keys, per-key status / last-4 / daily limit vs used, auto-
+refreshing), API Keys (add / test / enable / disable / rotate /
+delete), Providers & Fallback (the 5 providers, the `chat` chain
+visualised, per-model locks), Usage (today / 24h / 7d / 30d, by
+provider / model / key, recent requests), Database (read-only browse
+of all 8 tables with row counts), Settings (paid Grok toggle, daily
+budget) and Central Key (where to find the one client key). It lets
+the admin add keys and custom providers with no restart. Full key
+values are never displayed — only last-4.
 
-**Private by design:** this repo is PRIVATE. It holds gateway config,
-not secrets — but the config describes whose keys are pooled, and the
-admin panel is for the owner only. Never make it public.
+**Private by design:** this repo is PUBLIC (since 2026-11-28) but holds
+gateway config only, never secrets — no API key, token or password is
+ever committed. The config still describes whose keys are pooled, and
+the admin panel itself is for the owner only (Supabase Auth login).
 
 ## The free stack ($0, no card)
 
@@ -80,8 +89,13 @@ admin panel is for the owner only. Never make it public.
    set `LITELLM_SALT_KEY` before the first DB write (it cannot be
    changed afterwards). `ENCRYPTION_KEY` must be 64 hex chars
    (32 bytes) — the gateway refuses to start without it.
-4. Set `GATEWAY_API_URL` to the deployed gateway URL, and `VITE_API_URL`
-   for the admin static site.
+4. No admin-frontend env vars are needed: the panel self-configures.
+   Its `config.js` defaults to the public gateway URL, and on load it
+   fetches the Supabase URL + anon key from the gateway's public
+   `GET /api/admin/config` (anon key only — it can only authenticate).
+   (`GATEWAY_API_URL` / `VITE_API_URL` in `render.yaml` / `.env.example`
+   are legacy leftovers from before self-configuration; the panel no
+   longer reads them.)
 
 ### 3. Add keys (from the admin panel)
 
@@ -189,19 +203,32 @@ the code. Short version:
 ## Admin panel
 
 Single-page app in `admin/` (plain HTML/JS, no build step), served as
-the Render static site. Login via Supabase Auth (GoTrue REST, no SDK);
-the token lives in memory only. It shows overview cards, per-key usage
-with daily used/limit bars, the fallback feed, a quota page with the
-05:30 IST reset countdown, combo (fallback chain) management, a
-custom-provider form, and the paid-fallback toggle. The **Test** and
-enable/disable buttons are wired to `POST /api/admin/keys/{id}/test`
-and `/toggle`.
+the Render static site. **Login first:** the login screen is the only
+thing visible until a Supabase Auth sign-in succeeds (GoTrue REST, no
+SDK; the token lives in memory only). After login the Overview shows
+keys at a glance — how many keys are installed, and a per-key list
+(deployment, provider, status, last-4, daily limit vs used) — loaded
+live from the backend and auto-refreshed every 10 s, with a loading
+state while fetching and an error banner if the backend is
+unreachable. Other pages: API Keys (add / test / enable / disable /
+rotate / delete, custom-provider form), Providers & Fallback (the 5
+providers, the `chat` chain visualised, per-model locks), Usage
+(today / 24h / 7d / 30d, by provider / model / key, recent requests),
+Database (read-only browse of all 8 tables with row counts),
+Settings (paid Grok toggle, central-key daily budget) and Central Key
+(where to find the one client key in Render). The panel self-
+configures: it fetches the Supabase URL + anon key from the
+gateway's public `GET /api/admin/config` (anon key only), so no
+frontend env vars are needed. Full key values are never displayed —
+only last-4.
 
-**Status: built and unit-tested (66 tests, see `server/tests/`), but
-UNTESTED against a live deployment.** The `/api/admin/*` endpoints
-are served by the gateway's thin admin layer (`server/admin_api.py`,
-JWT + admins-table check on every call; plaintext keys are never
-returned — `key_last4` only).
+**Status: built and unit-tested (77 tests, see `server/tests/`).**
+The `/api/admin/*` endpoints are served by the gateway's thin admin
+layer (`server/admin_api.py`, JWT + admins-table check on every
+call; plaintext keys are never returned — `key_last4` only). The
+panel itself cannot be fully exercised until the one admin user is
+registered (README §1 step 5) — until then every admin call gets
+403 with a setup hint.
 
 ## Honest risks — read before taking friends' keys
 

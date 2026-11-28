@@ -3,6 +3,11 @@
 The admin panel (admin/app.js) calls these. This layer covers
 the upstream key pool, combos, quota overview and gateway
 settings — all backed by Supabase, all behind Supabase Auth.
+It also serves the read-only database browser
+(GET /api/admin/database: row counts + recent rows for the 8 real
+tables, encrypted key material stripped) and the provider/lock
+lists the panel's Providers & Fallback section renders
+(GET /api/admin/providers, GET /api/admin/locks).
 There is no separate management UI: the panel IS the admin UI
 (LiteLLM's /ui was removed with LiteLLM itself, 2026-11-28).
 
@@ -43,6 +48,49 @@ log = logging.getLogger("lite-llm.admin")
 UTC = timezone.utc
 _COMBO_NAME_RE = re.compile(r"^[A-Za-z0-9_.\-]+$")
 _PERIODS = {"today": 0, "24h": 1, "7d": 7, "30d": 30}
+
+# Tables the admin panel's Database section may browse. This is the
+# complete list of REAL gateway tables (migrations 001+002) — the
+# stray gw_* tables from a bad 2026-11-28 browser run are NOT here
+# and are never read or displayed. Rows are read-only; the panel
+# has no edit/delete buttons for them.
+_DB_TABLES = {
+    "provider_keys": {
+        "order": "created_at.desc",
+        "description": "Upstream keys in the rotation pool (encrypted at rest; the panel only ever sees last-4).",
+    },
+    "model_locks": {
+        "order": "created_at.desc",
+        "description": "Per-model cooldown locks — one bad model never blocks a whole key.",
+    },
+    "usage_history": {
+        "order": "created_at.desc",
+        "description": "One row per request — the source of truth for all usage counters.",
+    },
+    "usage_ledger": {
+        "order": "date.desc",
+        "description": "Daily aggregate per (date, provider, model, key) — what the Quota page reads.",
+    },
+    "combos": {
+        "order": "name.asc",
+        "description": "Fallback chains: one virtual model name = one ordered list of provider/model steps.",
+    },
+    "admin_settings": {
+        "order": "key.asc",
+        "description": "Gateway settings (fallback strategy, paid toggle, budgets) — survives restarts.",
+    },
+    "providers": {
+        "order": "id.asc",
+        "description": "Upstream providers: default free model, daily cap, category (freeTier / paid / custom).",
+    },
+    "admins": {
+        "order": "email.asc",
+        "description": "Supabase Auth users allowed into this panel.",
+    },
+}
+_DB_ROW_LIMIT = 25
+# Columns that must never leave the server, even for the admin.
+_DB_HIDDEN_COLUMNS = {"encrypted_key"}
 
 
 class AdminAuthError(Exception):
@@ -177,6 +225,12 @@ class AdminAPI:
             return 200, {"cleared": self.store.delete_all_locks()}
         if method == "GET" and rest == ["usage"]:
             return 200, self.usage(query.get("period", ["today"])[0])
+        if method == "GET" and rest == ["providers"]:
+            return 200, {"providers": self.store.list_providers()}
+        if method == "GET" and rest == ["locks"]:
+            return 200, {"locks": self.store.list_locks()}
+        if method == "GET" and rest == ["database"]:
+            return 200, self.database()
         raise AdminError(404, f"unknown admin endpoint: {method} {path}")
 
     # -- endpoints --------------------------------------------------------------
@@ -202,6 +256,31 @@ class AdminAPI:
             "status": "ok",
             "supabase": self.supabase.ping(),
         }
+
+    def database(self) -> dict:
+        """Read-only browse of the 8 real gateway tables: row counts
+        plus the most recent rows of each. Encrypted key material is
+        stripped before anything leaves the server; the panel renders
+        these rows read-only (no edit/delete actions exist)."""
+        tables = []
+        for name, spec in _DB_TABLES.items():
+            rows = [
+                {k: v for k, v in row.items() if k not in _DB_HIDDEN_COLUMNS}
+                for row in self.store.recent_rows(
+                    name, _DB_ROW_LIMIT, spec["order"]
+                )
+            ]
+            columns = sorted({key for row in rows for key in row})
+            tables.append(
+                {
+                    "name": name,
+                    "description": spec["description"],
+                    "count": self.store.count_rows(name),
+                    "columns": columns,
+                    "rows": rows,
+                }
+            )
+        return {"tables": tables}
 
     def _key_views(self) -> list[dict]:
         today = utc_today()

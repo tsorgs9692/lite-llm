@@ -5,115 +5,386 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>lite-llm — Admin</title>
 <style>
-  :root { color-scheme: light dark; }
-  body { font-family: system-ui, sans-serif; max-width: 960px; margin: 2rem auto; padding: 0 1rem; line-height: 1.5; }
-  h1 { font-size: 1.4rem; } h2 { font-size: 1.1rem; margin-top: 2rem; border-bottom: 1px solid #8884; padding-bottom: .25rem; }
-  table { border-collapse: collapse; width: 100%; font-size: .9rem; }
-  th, td { border: 1px solid #8884; padding: .4rem .6rem; text-align: left; }
-  input, select, button { font: inherit; padding: .4rem .6rem; margin: .2rem 0; }
-  button { cursor: pointer; }
-  .cards { display: flex; flex-wrap: wrap; gap: .75rem; }
-  .card { border: 1px solid #8884; border-radius: .5rem; padding: .75rem 1rem; min-width: 10rem; }
-  .card b { display: block; font-size: 1.4rem; }
-  .badge { border-radius: 1rem; padding: .1rem .6rem; font-size: .8rem; }
-  .active { background: #2a7d2a33; } .cooldown { background: #b5890033; }
-  .disabled, .invalid { background: #b3261e33; }
-  .bar { height: .5rem; background: #8883; border-radius: .25rem; overflow: hidden; }
-  .bar > div { height: 100%; background: #2a7d2a; }
-  .hidden { display: none; }
-  .muted { opacity: .7; font-size: .85rem; }
-  #login-error, #form-error { color: #b3261e; }
-  progress { width: 100%; }
+  /* lite-llm admin — single-page app, no build step, no dependencies.
+     Layout follows the admin-panel patterns that work everywhere
+     (OpenAI Platform Analytics, LiteLLM UI): a left sidebar for
+     navigation, a dashboard-first overview of metric tiles, data
+     tables with row actions, and usage broken down by key/model.
+     Light/dark follows the OS; the toggle overrides it. */
+  :root {
+    color-scheme: light dark;
+    --bg: #f6f7f9; --surface: #ffffff; --surface-2: #eef0f3;
+    --text: #17191c; --muted: #5d6670; --border: #d9dde3;
+    --accent: #0b6e4f; --accent-soft: #0b6e4f1a;
+    --danger: #b3261e; --danger-soft: #b3261e1a;
+    --warn: #8a6100; --warn-soft: #b5890033;
+    --ok: #1e7b34; --ok-soft: #1e7b3420;
+    --radius: .6rem;
+  }
+  html[data-theme="dark"] {
+    --bg: #0f1113; --surface: #181b1f; --surface-2: #22262c;
+    --text: #e8eaed; --muted: #9aa3ad; --border: #2e333a;
+    --accent: #4cc38a; --accent-soft: #4cc38a1f;
+    --danger: #f28b82; --danger-soft: #f28b821f;
+    --warn: #fbbc04; --warn-soft: #fbbc041f;
+    --ok: #4cc38a; --ok-soft: #4cc38a1f;
+  }
+  @media (prefers-color-scheme: dark) {
+    html:not([data-theme]) {
+      --bg: #0f1113; --surface: #181b1f; --surface-2: #22262c;
+      --text: #e8eaed; --muted: #9aa3ad; --border: #2e333a;
+      --accent: #4cc38a; --accent-soft: #4cc38a1f;
+      --danger: #f28b82; --danger-soft: #f28b821f;
+      --warn: #fbbc04; --warn-soft: #fbbc041f;
+      --ok: #4cc38a; --ok-soft: #4cc38a1f;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+    background: var(--bg); color: var(--text); line-height: 1.5; }
+  a { color: var(--accent); }
+  code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .85em;
+    background: var(--surface-2); padding: .1rem .35rem; border-radius: .3rem; }
+  pre { background: var(--surface-2); padding: .75rem 1rem; border-radius: var(--radius);
+    overflow-x: auto; font-size: .85rem; }
+
+  #app { display: flex; min-height: 100vh; }
+  /* --- sidebar --- */
+  #sidebar { width: 15rem; flex: none; background: var(--surface);
+    border-right: 1px solid var(--border); padding: 1rem .75rem;
+    display: flex; flex-direction: column; gap: .25rem;
+    position: sticky; top: 0; height: 100vh; }
+  #sidebar .brand { font-weight: 700; font-size: 1.05rem; padding: .25rem .5rem .75rem; }
+  #sidebar .brand small { display: block; font-weight: 400; color: var(--muted); font-size: .8rem; }
+  .nav-btn { display: block; width: 100%; text-align: left; border: 0; background: none;
+    color: var(--text); font: inherit; padding: .55rem .6rem; border-radius: .45rem;
+    cursor: pointer; }
+  .nav-btn:hover { background: var(--surface-2); }
+  .nav-btn.active { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+  #sidebar .spacer { flex: 1; }
+  #sidebar .side-foot { font-size: .8rem; color: var(--muted); padding: .5rem; }
+  #sidebar .side-foot button { font: inherit; }
+  /* --- main --- */
+  main { flex: 1; min-width: 0; padding: 1.25rem 1.5rem 3rem; max-width: 72rem; }
+  #topbar { display: flex; align-items: baseline; gap: .75rem; flex-wrap: wrap; }
+  #topbar h1 { font-size: 1.35rem; margin: 0; }
+  .pill { border-radius: 1rem; padding: .15rem .65rem; font-size: .8rem; font-weight: 600; }
+  .pill.ok { background: var(--ok-soft); color: var(--ok); }
+  .pill.warn { background: var(--warn-soft); color: var(--warn); }
+  .pill.bad { background: var(--danger-soft); color: var(--danger); }
+  .pill.mut { background: var(--surface-2); color: var(--muted); }
+  h2 { font-size: 1.05rem; margin: 1.75rem 0 .5rem; }
+  h3 { font-size: .95rem; margin: 1.25rem 0 .4rem; }
+  .muted { color: var(--muted); font-size: .85rem; }
+  .hidden { display: none !important; }
+  /* --- tiles (overview) --- */
+  .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(11rem, 1fr)); gap: .75rem; }
+  .tile { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
+    padding: .8rem 1rem; }
+  .tile .label { font-size: .8rem; color: var(--muted); }
+  .tile .value { font-size: 1.5rem; font-weight: 700; line-height: 1.2; }
+  .tile .sub { font-size: .8rem; color: var(--muted); }
+  /* --- cards / grids --- */
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(16rem, 1fr)); gap: .75rem; }
+  .card { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
+    padding: .9rem 1rem; }
+  .card h3 { margin-top: 0; }
+  /* --- tables --- */
+  .table-wrap { overflow-x: auto; background: var(--surface); border: 1px solid var(--border);
+    border-radius: var(--radius); }
+  table { border-collapse: collapse; width: 100%; font-size: .88rem; }
+  th, td { padding: .5rem .65rem; text-align: left; border-bottom: 1px solid var(--border);
+    vertical-align: top; }
+  th { color: var(--muted); font-weight: 600; white-space: nowrap; }
+  tr:last-child td { border-bottom: 0; }
+  td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+  td.mono, .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .82rem;
+    word-break: break-all; }
+  /* --- badges / bars --- */
+  .badge { border-radius: 1rem; padding: .1rem .6rem; font-size: .78rem; font-weight: 600; white-space: nowrap; }
+  .badge.active { background: var(--ok-soft); color: var(--ok); }
+  .badge.cooldown { background: var(--warn-soft); color: var(--warn); }
+  .badge.disabled, .badge.invalid { background: var(--danger-soft); color: var(--danger); }
+  .badge.freeTier { background: var(--ok-soft); color: var(--ok); }
+  .badge.paid { background: var(--warn-soft); color: var(--warn); }
+  .badge.custom { background: var(--surface-2); color: var(--muted); }
+  .bar { height: .5rem; background: var(--surface-2); border-radius: .25rem; overflow: hidden; min-width: 5rem; }
+  .bar > div { height: 100%; background: var(--accent); }
+  .bar.hot > div { background: var(--danger); }
+  /* --- forms / buttons --- */
+  input, select, button { font: inherit; padding: .45rem .6rem; }
+  input, select { background: var(--surface); color: var(--text); border: 1px solid var(--border);
+    border-radius: .4rem; }
+  button { cursor: pointer; border: 1px solid var(--border); background: var(--surface);
+    color: var(--text); border-radius: .4rem; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  button.danger { color: var(--danger); border-color: var(--danger); }
+  button:disabled { opacity: .55; cursor: default; }
+  button.small { padding: .2rem .5rem; font-size: .82rem; }
+  form.stack label { display: block; margin: .45rem 0; }
+  form.stack input, form.stack select { width: 100%; max-width: 26rem; }
+  #login-error, .error { color: var(--danger); }
+  #banner { margin: .75rem 0; padding: .6rem .9rem; border-radius: var(--radius); }
+  #banner.error { background: var(--danger-soft); color: var(--danger); }
+  #banner.info { background: var(--accent-soft); color: var(--accent); }
+  /* --- fallback chain steps --- */
+  .chain { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem; }
+  .step { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
+    padding: .5rem .75rem; }
+  .step b { display: block; font-size: .85rem; }
+  .step span { font-size: .8rem; color: var(--muted); }
+  .arrow { color: var(--muted); font-weight: 700; }
+  /* --- login --- */
+  #view-login { max-width: 26rem; margin: 4rem auto; background: var(--surface);
+    border: 1px solid var(--border); border-radius: var(--radius); padding: 1.5rem; }
+  #view-login h1 { margin-top: 0; }
+  /* --- mobile --- */
+  @media (max-width: 760px) {
+    #app { flex-direction: column; }
+    #sidebar { width: auto; height: auto; position: static; flex-direction: row;
+      flex-wrap: wrap; align-items: center; border-right: 0; border-bottom: 1px solid var(--border);
+      padding: .5rem; gap: .2rem; }
+    #sidebar .brand { padding: .25rem .5rem; }
+    #sidebar .brand small { display: none; }
+    #sidebar nav { display: flex; overflow-x: auto; flex: 1; }
+    .nav-btn { width: auto; white-space: nowrap; }
+    #sidebar .spacer { display: none; }
+    #sidebar .side-foot { padding: .25rem .5rem; }
+    main { padding: 1rem .9rem 3rem; }
+  }
 </style>
 </head>
 <body>
-<h1>lite-llm — private admin panel</h1>
-<p class="muted">One admin only. Login is Supabase Auth (email + password, public
-signup OFF). The gateway's upstream keys never appear in this page —
-only their last 4 characters and usage counters.</p>
+<div id="app">
+  <aside id="sidebar" class="hidden">
+    <div class="brand">lite-llm<small>private admin panel</small></div>
+    <nav id="nav">
+      <button class="nav-btn" data-route="overview">Overview</button>
+      <button class="nav-btn" data-route="keys">API Keys</button>
+      <button class="nav-btn" data-route="providers">Providers &amp; Fallback</button>
+      <button class="nav-btn" data-route="usage">Usage</button>
+      <button class="nav-btn" data-route="database">Database</button>
+      <button class="nav-btn" data-route="settings">Settings</button>
+      <button class="nav-btn" data-route="central">Central Key</button>
+    </nav>
+    <div class="spacer"></div>
+    <div class="side-foot">
+      <span id="admin-email"></span><br>
+      <button id="theme-btn" class="small" type="button">Dark / light</button>
+      <button id="signout-btn" class="small" type="button">Sign out</button>
+    </div>
+  </aside>
 
-<!-- Login (only view until authenticated) -->
-<section id="login-view">
-  <h2>Sign in</h2>
-  <form id="login-form">
-    <label>Email<br><input type="email" id="login-email" required autocomplete="username"></label><br>
-    <label>Password<br><input type="password" id="login-password" required autocomplete="current-password"></label><br>
-    <button type="submit">Sign in</button>
-    <p id="login-error"></p>
-  </form>
-  <p class="muted">No registration link exists on purpose: the single admin
-  account is created in the Supabase dashboard, and "Allow new users to
-  sign up" is OFF.</p>
-</section>
+  <main>
+    <div id="topbar" class="hidden">
+      <h1 id="page-title">Overview</h1>
+      <span id="pill-gateway" class="pill mut">gateway: …</span>
+      <span id="pill-supabase" class="pill mut">supabase: …</span>
+    </div>
+    <div id="banner" class="hidden"></div>
 
-<!-- Dashboard (hidden until login) -->
-<section id="dashboard-view" class="hidden">
-  <p><button id="signout-btn">Sign out</button>
-  <span id="admin-email" class="muted"></span></p>
+    <!-- Login (only view until authenticated) -->
+    <section id="view-login">
+      <h1>lite-llm — admin</h1>
+      <p class="muted">One admin only. Sign in with the Supabase Auth
+      account registered in the <code>admins</code> table. Public signup
+      is off — there is no registration link on purpose.</p>
+      <form id="login-form" class="stack">
+        <label>Email<br><input type="email" id="login-email" required autocomplete="username"></label>
+        <label>Password<br><input type="password" id="login-password" required autocomplete="current-password"></label>
+        <button type="submit" class="primary">Sign in</button>
+        <p id="login-error"></p>
+      </form>
+      <p class="muted">The gateway's upstream keys never appear in this
+      page — only their last 4 characters and usage counters. If
+      sign-in says “no admin configured yet”, the admin user still
+      needs registering in Supabase (README §1 step 5).</p>
+    </section>
 
-  <h2>Overview</h2>
-  <div class="cards" id="overview-cards">
-    <div class="card">Requests today<b id="ov-requests">–</b></div>
-    <div class="card">Active provider<b id="ov-provider">–</b></div>
-    <div class="card">Fallback events today<b id="ov-fallbacks">–</b></div>
-    <div class="card">OpenRouter resets in<b id="ov-reset">–</b></div>
-  </div>
-  <p class="muted">OpenRouter's daily cap resets 00:00 UTC = <b>05:30 IST</b>.
-  The countdown is computed locally — OpenRouter exposes no reset API.</p>
+    <!-- Dashboard views (hidden until login) -->
+    <div id="views" class="hidden">
 
-  <h2>Keys</h2>
-  <table>
-    <thead><tr><th>Provider</th><th>Label</th><th>Key</th><th>Status</th><th>Used today</th><th>Last error</th><th></th></tr></thead>
-    <tbody id="keys-body"><tr><td colspan="7" class="muted">Loading…</td></tr></tbody>
-  </table>
-  <p class="muted">Fill-first drain is normal: key 1 is used until it locks,
-  then key 2. "Key 1 exhausted → key 2 active" is expected, not an error.</p>
+      <section data-view="overview">
+        <div class="tiles">
+          <div class="tile"><div class="label">Keys installed</div><div class="value" id="ov-keys">–</div><div class="sub">upstream keys in rotation</div></div>
+          <div class="tile"><div class="label">Requests today</div><div class="value" id="ov-requests">–</div><div class="sub">UTC day, all providers</div></div>
+          <div class="tile"><div class="label">Active provider</div><div class="value" id="ov-provider" style="font-size:1.15rem">–</div><div class="sub">last successful request today</div></div>
+          <div class="tile"><div class="label">Fallback events today</div><div class="value" id="ov-fallbacks">–</div><div class="sub">requests that switched key/model</div></div>
+          <div class="tile"><div class="label">OpenRouter resets in</div><div class="value" id="ov-reset" style="font-size:1.15rem">–</div><div class="sub">00:00 UTC = 05:30 IST, computed locally</div></div>
+        </div>
+        <h2>Keys at a glance</h2>
+        <div class="table-wrap"><table>
+          <thead><tr><th>Deployment</th><th>Provider</th><th>Key</th><th>Status</th><th>Used today</th></tr></thead>
+          <tbody id="ov-keys-body"><tr><td colspan="5" class="muted">Loading keys…</td></tr></tbody>
+        </table></div>
+        <p><button id="ov-add-key-btn">Add a key</button>
+        <button id="ov-all-keys-btn">View all keys</button></p>
+        <h2>Quota today — per key</h2>
+        <div id="quota-list"><p class="muted">Loading…</p></div>
+        <p class="muted">Counters are ours, counted from <code>usage_ledger</code> — no
+        provider exposes a reset countdown. Each account's 50/day is its own;
+        per-key counters are never summed into one pool.</p>
+        <h2>Latest requests</h2>
+        <div class="table-wrap"><table>
+          <thead><tr><th>When (UTC)</th><th>Provider / model</th><th class="num">Tokens in</th><th class="num">Tokens out</th><th>Status</th></tr></thead>
+          <tbody id="ov-recent"><tr><td colspan="5" class="muted">Loading…</td></tr></tbody>
+        </table></div>
+      </section>
 
-  <h2>Add a key</h2>
-  <form id="add-key-form">
-    <select id="add-provider">
-      <option value="openrouter">OpenRouter</option>
-      <option value="nvidia_nim">NVIDIA NIM</option>
-      <option value="gemini">Gemini</option>
-      <option value="xai">Grok (xAI) — paid only</option>
-      <option value="custom">Custom provider</option>
-    </select>
-    <input id="add-label" placeholder="Label, e.g. Friend 1 — Aarav" required>
-    <input id="add-key" type="password" placeholder="Paste the upstream API key" required autocomplete="off">
-    <button type="submit">Validate &amp; add</button>
-    <p id="form-error"></p>
-    <p class="muted">The key is validated live against its provider before
-    anything is stored, then encrypted (AES-256-GCM) server-side. It joins
-    rotation immediately — no restart.</p>
-  </form>
+      <section data-view="keys" class="hidden">
+        <h2>Keys in rotation</h2>
+        <div class="table-wrap"><table>
+          <thead><tr><th>Deployment</th><th>Provider</th><th>Label</th><th>Key</th><th>Status</th><th>Used today</th><th>Model</th><th>Actions</th></tr></thead>
+          <tbody id="keys-body"><tr><td colspan="8" class="muted">Loading…</td></tr></tbody>
+        </table></div>
+        <p class="muted">Fill-first drain is normal: key 1 is used until it locks,
+        then key 2. “Key 1 exhausted → key 2 active” is expected, not an error.</p>
 
-  <h2>Add a custom provider</h2>
-  <form id="add-provider-form">
-    <input id="cp-name" placeholder="Display name, e.g. My Llama Server" required>
-    <input id="cp-base-url" placeholder="Base URL, must end in /v1" required>
-    <input id="cp-model" placeholder="Model ID as the provider reports it" required>
-    <input id="cp-key" type="password" placeholder="Provider API key" required autocomplete="off">
-    <button type="submit">Validate &amp; add provider</button>
-    <p class="muted">Validation calls GET {base_url}/models with the key.
-    The provider must be OpenAI-compatible (/v1/chat/completions).</p>
-  </form>
+        <h2>Add a key</h2>
+        <form id="add-key-form" class="stack">
+          <label>Provider
+            <select id="add-provider">
+              <option value="openrouter">OpenRouter</option>
+              <option value="nvidia_nim">NVIDIA NIM</option>
+              <option value="gemini">Gemini</option>
+              <option value="xai">Grok (xAI) — paid only</option>
+              <option value="custom">Custom provider</option>
+            </select></label>
+          <label>Label (optional) <input id="add-label" placeholder="e.g. Friend 1 — Aarav"></label>
+          <label>Upstream API key <input id="add-key" type="password" placeholder="Paste the upstream API key" required autocomplete="off"></label>
+          <button type="submit" class="primary">Validate &amp; add</button>
+          <p id="form-error" class="error"></p>
+          <p class="muted">The key is validated live against its provider before
+          anything is stored, then encrypted (AES-256-GCM) server-side. It joins
+          rotation immediately — no restart.</p>
+        </form>
 
-  <h2>Quota</h2>
-  <div id="quota-list"><p class="muted">Loading…</p></div>
-  <p class="muted">Counters are OURS, counted from usage_ledger — no provider
-  exposes a reset countdown. Per-key counters are never summed into one
-  pool: each account's 50/day is its own.</p>
+        <h2>Add a custom provider</h2>
+        <form id="add-provider-form" class="stack">
+          <label>Display name <input id="cp-name" placeholder="e.g. My Llama Server" required></label>
+          <label>Base URL <input id="cp-base-url" placeholder="https://…/v1 (must end in /v1)" required></label>
+          <label>Model ID <input id="cp-model" placeholder="Model ID as the provider reports it" required></label>
+          <label>Provider API key <input id="cp-key" type="password" placeholder="Provider API key" required autocomplete="off"></label>
+          <button type="submit" class="primary">Validate &amp; add provider</button>
+          <p class="muted">Validation calls GET {base_url}/models with the key.
+          The provider must be OpenAI-compatible (/v1/chat/completions).</p>
+        </form>
+      </section>
 
-  <h2>Combos (fallback chains)</h2>
-  <div id="combos-list"><p class="muted">Loading…</p></div>
+      <section data-view="providers" class="hidden">
+        <h2>Providers</h2>
+        <div class="grid" id="providers-grid"><p class="muted">Loading…</p></div>
+        <h2>Fallback chain — combo “chat”</h2>
+        <div id="combos-list"><p class="muted">Loading…</p></div>
+        <p class="muted">Every client request asks for model <code>chat</code> and
+        walks this chain in order. All three steps are free-tier models;
+        the paid Grok leg is off by default (see Settings).</p>
+        <h2>Model locks (cooldowns)</h2>
+        <div class="table-wrap"><table>
+          <thead><tr><th>Provider / model</th><th>Key</th><th>Locked until (UTC)</th><th>Backoff</th><th>Reason</th></tr></thead>
+          <tbody id="locks-body"><tr><td colspan="5" class="muted">Loading…</td></tr></tbody>
+        </table></div>
+        <p><button id="clear-locks-btn">Clear all model locks</button>
+        <span class="muted">Manually re-activate locked models (same as marking a key active).</span></p>
+      </section>
 
-  <h2>Settings</h2>
-  <label><input type="checkbox" id="paid-fallback-toggle"> Paid fallback (Grok) enabled</label>
-  <p class="muted">Off by default. Grok spends real money — it stays last in
-  the chain and behind a daily spend cap even when enabled.</p>
-  <p><button id="clear-locks-btn">Clear all model locks</button>
-  <span class="muted">Manually re-activate locked models (same as marking a key active).</span></p>
-</section>
+      <section data-view="usage" class="hidden">
+        <h2>Usage</h2>
+        <p>
+          <select id="usage-period">
+            <option value="today">Today (UTC)</option>
+            <option value="24h">Last 24 hours</option>
+            <option value="7d">Last 7 days</option>
+            <option value="30d">Last 30 days</option>
+          </select>
+        </p>
+        <div class="tiles" id="usage-tiles">
+          <div class="tile"><div class="label">Requests</div><div class="value" id="us-requests">–</div></div>
+          <div class="tile"><div class="label">Tokens in</div><div class="value" id="us-tokens-in">–</div></div>
+          <div class="tile"><div class="label">Tokens out</div><div class="value" id="us-tokens-out">–</div></div>
+          <div class="tile"><div class="label">Cost (USD)</div><div class="value" id="us-cost">–</div><div class="sub">0 when pricing is unknown</div></div>
+        </div>
+        <h3>By provider</h3>
+        <div class="table-wrap"><table>
+          <thead><tr><th>Provider</th><th class="num">Requests</th><th class="num">Tokens in</th><th class="num">Tokens out</th></tr></thead>
+          <tbody id="usage-by-provider"><tr><td colspan="4" class="muted">Loading…</td></tr></tbody>
+        </table></div>
+        <h3>By model</h3>
+        <div class="table-wrap"><table>
+          <thead><tr><th>Model</th><th class="num">Requests</th><th class="num">Tokens in</th><th class="num">Tokens out</th></tr></thead>
+          <tbody id="usage-by-model"><tr><td colspan="4" class="muted">Loading…</td></tr></tbody>
+        </table></div>
+        <h3>Recent requests</h3>
+        <div class="table-wrap"><table>
+          <thead><tr><th>When (UTC)</th><th>Provider / model</th><th class="num">Tokens in</th><th class="num">Tokens out</th><th>Status</th><th>Error</th></tr></thead>
+          <tbody id="usage-recent"><tr><td colspan="6" class="muted">Loading…</td></tr></tbody>
+        </table></div>
+      </section>
+
+      <section data-view="database" class="hidden">
+        <h2>Database — read-only</h2>
+        <p class="muted">All 8 gateway tables in Supabase. Row counts and the
+        most recent 25 rows of each. There are no edit or delete buttons
+        here on purpose — this view is for inspection only. Encrypted key
+        material is never sent to this page.</p>
+        <div class="grid" id="db-tables"><p class="muted">Loading…</p></div>
+        <div id="db-detail" class="hidden">
+          <h3 id="db-detail-title">Table</h3>
+          <div class="table-wrap"><table><thead id="db-detail-head"></thead><tbody id="db-detail-body"></tbody></table></div>
+        </div>
+      </section>
+
+      <section data-view="settings" class="hidden">
+        <h2>Settings</h2>
+        <p><label><input type="checkbox" id="paid-fallback-toggle"> Paid fallback (Grok) enabled</label></p>
+        <p class="muted">Off by default. Grok spends real money — it stays last in
+        the chain and behind a daily spend cap even when enabled.</p>
+        <h3>Central-key daily budget</h3>
+        <p>
+          <input type="number" id="budget-input" min="1" step="1" style="width:8rem">
+          requests / day
+          <button id="budget-save-btn" class="small">Save</button>
+        </p>
+        <p class="muted">A soft guardrail on the single central key. The gateway
+        counts it from its own ledger; upstream free caps still apply per key.</p>
+        <h3>Rotation &amp; reset</h3>
+        <div class="table-wrap"><table><tbody id="settings-table">
+          <tr><td colspan="2" class="muted">Loading…</td></tr>
+        </tbody></table></div>
+      </section>
+
+      <section data-view="central" class="hidden">
+        <h2>Central key — the one key clients use</h2>
+        <p>Every client (AntiGravity, curl, any OpenAI-compatible tool) uses
+        <b>one</b> key against this gateway. That key is the value of the
+        <code>LITELLM_MASTER_KEY</code> environment variable on the Render
+        web service. The name is kept from LiteLLM days so the Render env
+        contract does not change — in this build it is only a client key,
+        compared locally by the gateway.</p>
+        <p><b>Its value is never shown in this panel</b> — not even to the
+        admin. Find it here:</p>
+        <ol>
+          <li>Render dashboard → service <code>lite-llm-gateway</code> → <b>Environment</b></li>
+          <li>Find <code>LITELLM_MASTER_KEY</code> and click the eye icon to reveal it</li>
+          <li>Copy it into your client as <code>Authorization: Bearer &lt;central-key&gt;</code></li>
+        </ol>
+        <h3>Gateway base URL</h3>
+        <p><code id="central-base-url">–</code>
+        <button id="copy-base-url" class="small">Copy</button></p>
+        <h3>Example request</h3>
+        <pre id="central-curl">curl &lt;gateway&gt;/v1/chat/completions \
+  -H "Authorization: Bearer &lt;central-key&gt;" \
+  -H "Content-Type: application/json" \
+  -d '{"model": "chat", "messages": [{"role": "user", "content": "Hello"}]}'</pre>
+        <button id="copy-curl" class="small">Copy example</button>
+        <p class="muted">Model <code>chat</code> is the fallback chain:
+        OpenRouter free → NVIDIA free → Gemini free. The gateway sleeps
+        after 15 min idle on Render free — the first request after that
+        takes ~30–60 s; that is normal, not a failure.</p>
+      </section>
+    </div>
+  </main>
+</div>
 
 <script src="./config.js"></script>
 <script src="./app.js"></script>
