@@ -1,11 +1,11 @@
-"""Tests for the seed/sync module (server/seed.py)."""
+"""Tests for the seed module (server/seed.py)."""
 import os
 import unittest
 from unittest import mock
 
 from .. import seed as seed_module
 from ..crypto import decrypt_key
-from .fakes import FakeLiteLLM, seeded_store
+from .fakes import seeded_store
 
 KEY = bytes.fromhex("11" * 32)
 
@@ -40,19 +40,6 @@ class TestSeed(unittest.TestCase):
         self.assertEqual(changed, 1)
         row = store.find_key_by_deployment("or-1")
         self.assertEqual(decrypt_key(row["encrypted_key"], KEY), "sk-or-new-2222")
-
-    def test_sync_registers_missing_deployments(self):
-        store = seeded_store()
-        fake = FakeLiteLLM()
-        env = {"OPENROUTER_API_KEY_1": "sk-or-one-aaaa"}
-        with mock.patch.dict(os.environ, env, clear=False):
-            seed_module.seed_env_keys(store, KEY)
-        registered = seed_module.sync_deployments(store, fake, KEY)
-        self.assertEqual(registered, 1)
-        self.assertIn("or-1", fake.deployments)
-        # Second sync: nothing missing.
-        self.assertEqual(seed_module.sync_deployments(store, fake, KEY), 0)
-
 
 if __name__ == "__main__":
     unittest.main()

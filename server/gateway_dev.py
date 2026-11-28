@@ -1,16 +1,13 @@
 """Local development entrypoint: gateway only, no supervisor.
 
-Starts just the gateway server on $PORT (default 4000) against a
-LiteLLM that is ALREADY running (e.g. ``litellm --config
-litellm_config.yaml --port 4001`` with LITELLM_URL set). Uses an
+Starts just the gateway server on $PORT (default 4000). Uses an
 in-memory store unless Supabase env vars are set, so the admin
 API and router can be exercised without any cloud service.
 
-    LITELLM_URL=http://127.0.0.1:4001 python3 -m server.gateway_dev
+    python3 -m server.gateway_dev
 
 NOT for production: the supervisor (server/supervisor.py) is the
-production entrypoint — it owns the LiteLLM subprocess and the
-startup seeding.
+production entrypoint — it owns startup seeding.
 """
 from __future__ import annotations
 

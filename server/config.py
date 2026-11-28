@@ -7,16 +7,13 @@ rather than serving half-broken traffic.
 Environment variables (see .env.example for the full list):
   Required in production:
     SUPABASE_URL, SUPABASE_ANON_KEY, SUPABASE_SERVICE_ROLE_KEY,
-    ENCRYPTION_KEY (64 hex chars, AES-256), LITELLM_MASTER_KEY,
-    DATABASE_URL (only LiteLLM needs it; the gateway itself talks
-    to Supabase over HTTPS, not Postgres).
+    ENCRYPTION_KEY (64 hex chars, AES-256), LITELLM_MASTER_KEY
+    (the ONE central client key — the env name is kept so the
+    Render contract does not change; in this build it is only a
+    client key, compared locally).
   Optional:
     PORT (Render injects it; default 4000 for local dev),
-    LITELLM_URL (default http://127.0.0.1:4000 — LiteLLM runs as a
-    subprocess on localhost, managed by server/supervisor.py),
-    LITELLM_CONFIG (default /app/litellm_config.yaml),
     ADMIN_ALLOWED_ORIGINS (comma-separated, default "*"),
-    GATEWAY_KEY_PROBE_TTL (seconds, default 60),
     GATEWAY_REQUEST_TIMEOUT (seconds, default 120).
 """
 from __future__ import annotations
@@ -50,16 +47,12 @@ class Config:
 
     def __init__(self, require_secrets: bool = True) -> None:
         self.port = _get_int("PORT", 4000)
-        self.litellm_url = (_get("LITELLM_URL") or "http://127.0.0.1:4000").rstrip("/")
-        self.litellm_config = _get("LITELLM_CONFIG") or "/app/litellm_config.yaml"
         self.supabase_url = _get("SUPABASE_URL")
         self.supabase_anon_key = _get("SUPABASE_ANON_KEY")
         self.supabase_service_role_key = _get("SUPABASE_SERVICE_ROLE_KEY")
         self.encryption_key_hex = _get("ENCRYPTION_KEY")
         self.litellm_master_key = _get("LITELLM_MASTER_KEY")
-        self.database_url = _get("DATABASE_URL")
         self.admin_allowed_origins = _get("ADMIN_ALLOWED_ORIGINS") or "*"
-        self.key_probe_ttl = _get_int("GATEWAY_KEY_PROBE_TTL", 60)
         self.request_timeout = _get_int("GATEWAY_REQUEST_TIMEOUT", 120)
 
         if require_secrets:

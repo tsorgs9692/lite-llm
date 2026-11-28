@@ -1,3 +1,9 @@
+# INERT SINCE 2026-11-28 — LiteLLM was removed (OOM on the 512 MB
+# Render free tier); the gateway now calls providers directly
+# (server/upstream.py). This file is kept in git for a week as
+# a rollback only. It is NOT copied into the Docker image and
+# no code reads it.
+#
 # lite-llm — LiteLLM Proxy configuration (initial scaffold)
 #
 # Engine: LiteLLM Proxy, STORE_MODEL_IN_DB=true so models/credentials
@@ -99,6 +105,13 @@ general_settings:
   # Database (Supabase session pooler) — holds models, credentials,
   # virtual keys and spend logs. Required for the admin UI to manage
   # models/keys with no restart.
+  # NOTE: the supervisor (server/supervisor.py) derives a DB-less
+  # effective config from this file when DATABASE_URL is unset:
+  # store_model_in_db becomes false and database_url is dropped, so
+  # LiteLLM never initialises Prisma and the stack fits in Render
+  # free's 512 MB. Deployments are then registered in-memory via
+  # /model/new at startup sync. Setting DATABASE_URL re-enables
+  # the DB automatically — no config change needed.
   store_model_in_db: true
   master_key: os.environ/LITELLM_MASTER_KEY
   database_url: os.environ/DATABASE_URL

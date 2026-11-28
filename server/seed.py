@@ -1,19 +1,21 @@
 """Startup seeding — env keys into the rotation pool.
 
-The three OpenRouter env keys (+ NVIDIA + Gemini) are configured
-in litellm_config.yaml as deployments or-1/or-2/or-3/nvidia/gemini.
-For the router to rotate over them with per-key locks and daily
-counters, they need rows in ``provider_keys``. This module creates
-those rows idempotently on every gateway start:
+The three OpenRouter env keys (+ NVIDIA + Gemini) map to
+deployments or-1/or-2/or-3/nvidia/gemini (the ``litellm_deployment``
+column — kept its name so no migration is needed). For the router
+to rotate over them with per-key locks and daily counters, they
+need rows in ``provider_keys``. This module creates those rows
+idempotently on every gateway start:
 
-  * keyed by ``litellm_deployment`` (unique): a row already present
-    with the same key_last4 is left alone; a rotated env key
-    updates the ciphertext + last4 in place.
+  * keyed by deployment (unique): a row already present with the
+    same key_last4 is left alone; a rotated env key updates the
+    ciphertext + last4 in place.
   * the env key value is encrypted (AES-256-GCM) before storage;
     the plaintext never leaves the process.
-  * after seeding, ``sync_deployments()`` makes sure every active
-    row's deployment exists in LiteLLM (re-registering any that
-    were created while LiteLLM was unreachable).
+  * no registration step exists any more: the router resolves
+    store rows at request time, so a seeded row joins the
+    rotation immediately (LiteLLM's deployment sync is gone
+    with LiteLLM itself, 2026-11-28).
 
 Runs once at supervisor startup. A failure here (Supabase down)
 is logged, not fatal: the gateway still serves, the router just
@@ -26,8 +28,7 @@ import logging
 import os
 
 from . import crypto
-from .litellm_client import LiteLLMClient
-from .providers import PROVIDERS, litellm_model
+from .providers import PROVIDERS
 from .store import Store
 
 log = logging.getLogger("lite-llm.seed")
@@ -76,37 +77,3 @@ def seed_env_keys(store: Store, encryption_key: bytes) -> int:
         log.info("seeded env key %s (provider %s)", deployment, provider)
     return changed
 
-
-def sync_deployments(store: Store, litellm: LiteLLMClient, encryption_key: bytes) -> int:
-    """Ensure every active key row has a LiteLLM deployment.
-
-    Compares the store's deployments against LiteLLM's /v1/models
-    and registers any missing ones (decrypting the key in memory,
-    localhost only). Returns the number registered.
-    """
-    try:
-        known = {m.get("id") for m in litellm.list_models()}
-    except Exception:  # noqa: BLE001 — LiteLLM down: sync later
-        log.warning("deployment sync skipped: LiteLLM unreachable")
-        return 0
-    registered = 0
-    for key in store.list_keys(active_only=True):
-        deployment = key.get("litellm_deployment")
-        if not deployment or deployment in known:
-            continue
-        try:
-            plaintext = crypto.decrypt_key(key["encrypted_key"], encryption_key)
-        except crypto.DecryptError:
-            log.error("cannot decrypt stored key %s; skipping deployment sync", deployment)
-            continue
-        meta = key.get("meta") or {}
-        ok = litellm.create_deployment(
-            deployment,
-            model=litellm_model(key["provider"], str(key.get("model") or "")),
-            api_key=plaintext,
-            api_base=meta.get("base_url") if isinstance(meta, dict) else None,
-        )
-        if ok:
-            registered += 1
-            log.info("registered missing LiteLLM deployment %s", deployment)
-    return registered

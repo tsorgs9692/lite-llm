@@ -1,10 +1,10 @@
 """Thin admin backend — the /api/admin/* endpoints.
 
-The admin panel (admin/app.js) calls these; LiteLLM's own /ui
-covers models/credentials/virtual keys. This layer covers what
-LiteLLM does not: the upstream key pool, combos, quota overview
-and gateway settings — all backed by Supabase, all behind
-Supabase Auth.
+The admin panel (admin/app.js) calls these. This layer covers
+the upstream key pool, combos, quota overview and gateway
+settings — all backed by Supabase, all behind Supabase Auth.
+There is no separate management UI: the panel IS the admin UI
+(LiteLLM's /ui was removed with LiteLLM itself, 2026-11-28).
 
 Auth (every endpoint): the browser sends the Supabase JWT it got
 from GoTrue login. The backend verifies it with GoTrue
@@ -33,8 +33,7 @@ import uuid
 from datetime import date, datetime, timedelta, timezone
 
 from . import crypto
-from .litellm_client import LiteLLMClient
-from .providers import PROVIDERS, litellm_model, validate_key
+from .providers import PROVIDERS, validate_key
 from .quota import utc_today
 from .store import Store, StoreError
 from .supabase_client import SupabaseClient
@@ -65,12 +64,10 @@ class AdminAPI:
         self,
         store: Store,
         supabase: SupabaseClient,
-        litellm: LiteLLMClient,
         encryption_key: bytes,
     ) -> None:
         self.store = store
         self.supabase = supabase
-        self.litellm = litellm
         self.encryption_key = encryption_key
 
     # -- dispatch ---------------------------------------------------------
@@ -203,7 +200,6 @@ class AdminAPI:
     def health(self) -> dict:
         return {
             "status": "ok",
-            "litellm": self.litellm.health(),
             "supabase": self.supabase.ping(),
         }
 
@@ -257,7 +253,8 @@ class AdminAPI:
             daily_limit=result.daily_limit if result.daily_limit is not None else entry.get("daily_limit"),
             meta={},
         )
-        self._register_deployment(row, model=model, api_base=None, api_key=key)
+        # No registration step: the router resolves store rows at
+        # request time, so the key joins the rotation immediately.
         return self._key_view(row)
 
     def add_provider(self, data: dict) -> dict:
@@ -282,7 +279,6 @@ class AdminAPI:
             daily_limit=None,
             meta={"display_name": name, "base_url": base_url, "model": model},
         )
-        self._register_deployment(row, model=model, api_base=base_url, api_key=key)
         return self._key_view(row)
 
     def test_key(self, key_id: str) -> dict:
@@ -323,9 +319,6 @@ class AdminAPI:
     def delete_key(self, key_id: str) -> dict:
         key = self._get_key_or_404(key_id)
         self.store.delete_key(key_id)
-        deployment = key.get("litellm_deployment")
-        if deployment:
-            self.litellm.delete_deployment(deployment)  # best effort
         return {"deleted": True, "id": key_id}
 
     def upsert_combo(self, data: dict) -> dict:
@@ -445,36 +438,6 @@ class AdminAPI:
         if not rows:
             return 1
         return max(int(r.get("priority", 999)) for r in rows) + 1
-
-    def _register_deployment(
-        self, row: dict, *, model: str, api_base: str | None, api_key: str
-    ) -> None:
-        """Register the key's deployment with LiteLLM (no restart).
-
-        The plaintext key is sent to LiteLLM over localhost only,
-        so LiteLLM can call the upstream; it is never logged and
-        never returned to the panel. LiteLLM stores it encrypted
-        in its own credential store (LITELLM_SALT_KEY).
-
-        LiteLLM being temporarily unreachable must not fail the
-        add-key call: the row is stored, and server/seed.py's
-        deployment sync re-registers missing deployments on the
-        next gateway start.
-        """
-        deployment = str(row.get("litellm_deployment"))
-        ok = self.litellm.create_deployment(
-            deployment,
-            model=litellm_model(row["provider"], model),
-            api_key=api_key,
-            api_base=api_base,
-        )
-        if not ok:
-            log.warning(
-                "LiteLLM deployment %s could not be registered now; "
-                "it will be synced on the next gateway start",
-                deployment,
-            )
-
 
 def _encode(payload: dict) -> bytes:
     return json.dumps(payload).encode("utf-8")

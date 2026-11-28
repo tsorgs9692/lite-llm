@@ -6,11 +6,13 @@ by default, and what its free quota looks like. Adding a provider
 means adding one entry here (and one row in the Supabase
 ``providers`` table, seeded by migration 002) — no router change.
 
-The registry is deliberately OpenAI-compatible-first: LiteLLM owns
-execution/translation, so the gateway only needs the metadata that
-drives key validation, quota display and reset clocks. Non-OpenAI
-providers (Gemini's native format) are reached through LiteLLM's
-own adapters; the registry only records how to *validate* their key.
+The registry is deliberately OpenAI-compatible-first: the gateway
+calls each provider's ``/chat/completions`` directly (see
+``server/upstream.py``), so the registry records the chat base URL
+and auth style per provider. Non-OpenAI providers are reached
+through their OpenAI-compatible endpoint — Gemini's is
+``.../v1beta/openai/`` (Bearer key), NOT its native ``/v1beta``
+root; the native root is only used for live key validation.
 
 Validation endpoints (research report §3/§6.5):
   * OpenRouter: GET https://openrouter.ai/api/v1/key — returns the
@@ -43,7 +45,6 @@ PROVIDERS: dict[str, dict] = {
         "validate_method": "GET",
         "timeout_ms": 15_000,
         "default_model": "nvidia/nemotron-3-ultra-550b-a55b:free",
-        "litellm_prefix": "openrouter/",
         "daily_limit": 50,
         "reset_clock": "utc-midnight",
         "category": "freeTier",
@@ -56,7 +57,6 @@ PROVIDERS: dict[str, dict] = {
         "validate_method": "GET",
         "timeout_ms": 15_000,
         "default_model": "meta/llama-3.2-90b-vision-instruct",
-        "litellm_prefix": "nvidia_nim/",
         "daily_limit": None,  # 40 req/min, no published daily cap
         "reset_clock": None,
         "category": "freeTier",
@@ -64,12 +64,15 @@ PROVIDERS: dict[str, dict] = {
     "gemini": {
         "display_name": "Google Gemini",
         "base_url": "https://generativelanguage.googleapis.com/v1beta",
+        # Chat completions go through Gemini's OpenAI-compatible
+        # endpoint, which takes a Bearer key (the native /v1beta
+        # root above is only for key validation with x-goog-api-key).
+        "chat_base_url": "https://generativelanguage.googleapis.com/v1beta/openai/",
         "auth_header": "x-goog-api-key",
         "validate_url": "https://generativelanguage.googleapis.com/v1beta/models",
         "validate_method": "GET",
         "timeout_ms": 15_000,
         "default_model": "gemini-2.5-flash",
-        "litellm_prefix": "gemini/",
         "daily_limit": 20,  # verify live in AI Studio; repeatedly cut
         "reset_clock": "pacific-midnight",
         "category": "freeTier",
@@ -82,7 +85,6 @@ PROVIDERS: dict[str, dict] = {
         "validate_method": "GET",
         "timeout_ms": 15_000,
         "default_model": "grok-4.3",
-        "litellm_prefix": "xai/",
         "daily_limit": None,  # PAID ONLY — no free tier at all
         "reset_clock": None,
         "category": "paid",
@@ -95,7 +97,6 @@ PROVIDERS: dict[str, dict] = {
         "validate_method": "GET",
         "timeout_ms": 15_000,
         "default_model": None,  # per-key, from the admin form
-        "litellm_prefix": "openai/",
         "daily_limit": None,
         "reset_clock": None,
         "category": "custom",
@@ -169,11 +170,36 @@ def validate_key(
     return ValidationResult(True, "key is valid", daily_limit=daily_limit)
 
 
-def litellm_model(provider: str, model: str) -> str:
-    """LiteLLM model string for a (provider, upstream model) pair,
-    e.g. ('openrouter', 'x/y:free') -> 'openrouter/x/y:free'."""
-    entry = PROVIDERS[provider]
-    prefix = entry["litellm_prefix"]
-    if model.startswith(prefix):
-        return model
-    return prefix + model
+def resolve_chat_endpoint(
+    provider: str, model: str, meta: dict | None = None
+) -> tuple[str, str, str]:
+    """Where a chat-completion call for one provider key goes.
+
+    Returns (base_url, bare_model, auth_header). The stored ``model``
+    is already the bare upstream model id (e.g. OpenRouter
+    ``nvidia/nemotron-3-ultra-550b-a55b:free``); it is returned
+    unchanged except that a provider prefix is stripped if one was
+    stored by mistake. Raises ValueError for an unknown provider or
+    a custom provider with no/invalid base URL.
+
+    Auth: every provider's chat endpoint takes a Bearer key except
+    Gemini's native API — but chat goes through Gemini's
+    OpenAI-compatible endpoint, which also takes Bearer, so the
+    registry's ``x-goog-api-key`` is overridden here.
+    """
+    meta = meta or {}
+    if provider == "custom":
+        base_url = str(meta.get("base_url") or "")
+        if not base_url.startswith("https://"):
+            raise ValueError(
+                "custom provider needs an https:// base_url (set it in the admin panel)"
+            )
+        return base_url.rstrip("/"), model, "bearer"
+    entry = PROVIDERS.get(provider)
+    if entry is None:
+        raise ValueError(f"unknown provider: {provider}")
+    base_url = str(entry.get("chat_base_url") or entry.get("base_url") or "")
+    if not base_url:
+        raise ValueError(f"provider {provider} has no chat base URL")
+    auth_header = "bearer" if provider == "gemini" else str(entry.get("auth_header") or "bearer")
+    return base_url.rstrip("/"), model, auth_header

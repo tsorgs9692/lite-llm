@@ -1,7 +1,7 @@
 # lite-llm — Render Blueprint (free tier, no card)
 #
 # One Blueprint provisions BOTH services from this repo:
-#   1. lite-llm-gateway — free web service (LiteLLM Proxy, Docker)
+#   1. lite-llm-gateway — free web service (minimal proxy, Docker)
 #   2. gateway-admin    — free static site (the admin frontend, ./admin)
 #
 # FREE-TIER FACTS (verified in the research report, 2026-11-28):
@@ -46,7 +46,8 @@ services:
         sync: false
       - key: CUSTOM_PROVIDER_API_KEY
         sync: false
-      # LiteLLM + Supabase wiring.
+      # Supabase wiring. (DATABASE_URL below is legacy — unused since
+      # LiteLLM was removed 2026-11-28; kept to avoid env churn.)
       - key: DATABASE_URL
         sync: false
       - key: SUPABASE_URL
@@ -60,12 +61,14 @@ services:
       # Losing it = losing all stored keys (friends re-issue). Generate once.
       - key: ENCRYPTION_KEY
         generateValue: true
-      # LiteLLM master key (the one central gateway key is a virtual key
-      # derived from this; the master key itself never leaves the server).
+      # Gateway master key — this IS the one central client key
+      # (compared locally; the name is kept so the env contract
+      # does not change). The master key itself never leaves the server
+      # except as the Bearer token clients present.
       - key: LITELLM_MASTER_KEY
         generateValue: true
-      # Salt for LiteLLM's credential store. Set BEFORE the first DB write;
-      # it cannot be changed afterwards.
+      # LEGACY — unused since LiteLLM was removed 2026-11-28.
+      # Kept only to avoid env churn; safe to delete.
       - key: LITELLM_SALT_KEY
         generateValue: true
       - key: STORE_MODEL_IN_DB

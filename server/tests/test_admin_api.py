@@ -11,16 +11,15 @@ from unittest import mock
 from .. import admin_api
 from ..admin_api import AdminAPI
 from ..crypto import encrypt_key
-from .fakes import FakeLiteLLM, FakeSupabase, add_key_row, seeded_store
+from .fakes import FakeSupabase, add_key_row, seeded_store
 
 KEY = bytes.fromhex("11" * 32)
 AUTH = {"Authorization": "Bearer admin-jwt"}
 
 
-def _api(store=None, fake=None):
+def _api(store=None):
     store = store or seeded_store()
-    fake = fake or FakeLiteLLM()
-    return AdminAPI(store, FakeSupabase(), fake, KEY), store, fake
+    return AdminAPI(store, FakeSupabase(), KEY), store
 
 
 def _call(api, method, path, headers=None, body=None, query=None):
@@ -33,18 +32,18 @@ def _call(api, method, path, headers=None, body=None, query=None):
 
 class TestAdminAuth(unittest.TestCase):
     def test_no_token_401(self):
-        api, _, _ = _api()
+        api, _ = _api()
         status, body = _call(api, "GET", "/api/admin/overview")
         self.assertEqual(status, 401)
 
     def test_bad_token_401(self):
-        api, _, _ = _api()
+        api, _ = _api()
         status, _ = _call(api, "GET", "/api/admin/overview",
                           headers={"Authorization": "Bearer nope"})
         self.assertEqual(status, 401)
 
     def test_valid_login_but_not_admin_403(self):
-        api, _, _ = _api()
+        api, _ = _api()
         status, body = _call(api, "GET", "/api/admin/overview",
                              headers={"Authorization": "Bearer user-jwt"})
         self.assertEqual(status, 403)
@@ -53,13 +52,13 @@ class TestAdminAuth(unittest.TestCase):
     def test_no_admins_configured_403(self):
         store = seeded_store()
         store.admins.clear()
-        api, _, _ = _api(store=store)
+        api, _ = _api(store=store)
         status, body = _call(api, "GET", "/api/admin/overview", headers=AUTH)
         self.assertEqual(status, 403)
         self.assertIn("no admin configured", body["error"]["message"])
 
     def test_admin_passes(self):
-        api, _, _ = _api()
+        api, _ = _api()
         status, body = _call(api, "GET", "/api/admin/overview", headers=AUTH)
         self.assertEqual(status, 200)
         self.assertIn("requests_today", body)
@@ -67,7 +66,7 @@ class TestAdminAuth(unittest.TestCase):
 
 class TestAdminKeys(unittest.TestCase):
     def test_overview_shape_matches_panel(self):
-        api, store, _ = _api()
+        api, store = _api()
         add_key_row(store, provider="openrouter", deployment="or-1",
                     model="nvidia/nemotron-3-ultra-550b-a55b:free", priority=1)
         status, body = _call(api, "GET", "/api/admin/overview", headers=AUTH)
@@ -79,7 +78,7 @@ class TestAdminKeys(unittest.TestCase):
         self.assertEqual(body["combos"][0]["name"], "chat")
 
     def test_add_key_validates_encrypts_and_registers(self):
-        api, store, fake = _api()
+        api, store = _api()
         with mock.patch.object(
             admin_api, "validate_key",
             return_value=type("R", (), {"ok": True, "message": "ok", "daily_limit": 50})(),
@@ -95,15 +94,11 @@ class TestAdminKeys(unittest.TestCase):
         self.assertEqual(body["key_last4"], "cdef")
         row = store.get_key(body["id"])
         self.assertNotEqual(row["encrypted_key"], b"sk-or-test-key-abcdef")
-        self.assertEqual(len(fake.created_deployments), 1)
-        self.assertTrue(fake.created_deployments[0]["deployment"].startswith("openrouter-"))
-        self.assertEqual(
-            fake.created_deployments[0]["model"],
-            "openrouter/nvidia/nemotron-3-ultra-550b-a55b:free",
-        )
+        # No registration step any more: the router resolves the
+        # store row at request time, so the key is live immediately.
 
     def test_add_key_rejected_when_invalid(self):
-        api, _, _ = _api()
+        api, _ = _api()
         with mock.patch.object(
             admin_api, "validate_key",
             return_value=type("R", (), {"ok": False, "message": "provider rejected the key (HTTP 401)", "daily_limit": None})(),
@@ -115,14 +110,14 @@ class TestAdminKeys(unittest.TestCase):
         self.assertIn("validation failed", body["error"]["message"])
 
     def test_add_key_custom_must_use_provider_form(self):
-        api, _, _ = _api()
+        api, _ = _api()
         status, body = _call(api, "POST", "/api/admin/keys", headers=AUTH, body={
             "provider": "custom", "label": "X", "key": "k",
         })
         self.assertEqual(status, 400)
 
     def test_add_provider(self):
-        api, store, fake = _api()
+        api, store = _api()
         with mock.patch.object(
             admin_api, "validate_key",
             return_value=type("R", (), {"ok": True, "message": "ok", "daily_limit": None})(),
@@ -134,10 +129,10 @@ class TestAdminKeys(unittest.TestCase):
         self.assertEqual(status, 201)
         row = store.get_key(body["id"])
         self.assertEqual(row["meta"]["base_url"], "https://llama.example.com/v1")
-        self.assertEqual(fake.created_deployments[0]["model"], "openai/llama-3-70b")
+        self.assertEqual(row["model"], "llama-3-70b")
 
     def test_add_provider_rejects_bad_base_url(self):
-        api, _, _ = _api()
+        api, _ = _api()
         for bad in ("http://x.example.com/v1", "https://x.example.com/api"):
             status, _ = _call(api, "POST", "/api/admin/providers", headers=AUTH, body={
                 "name": "X", "base_url": bad, "model": "m", "key": "k",
@@ -145,7 +140,7 @@ class TestAdminKeys(unittest.TestCase):
             self.assertEqual(status, 400)
 
     def test_test_key(self):
-        api, store, _ = _api()
+        api, store = _api()
         row = store.insert_key({
             "provider": "openrouter", "label": "T",
             "encrypted_key": encrypt_key("sk-or-real", KEY), "key_last4": "real",
@@ -163,7 +158,7 @@ class TestAdminKeys(unittest.TestCase):
         self.assertEqual(body["test_status"], "active")
 
     def test_toggle_clears_locks_on_enable(self):
-        api, store, _ = _api()
+        api, store = _api()
         row = add_key_row(store, provider="openrouter", deployment="or-1",
                           model="m", priority=1)
         store.upsert_lock({
@@ -181,7 +176,7 @@ class TestAdminKeys(unittest.TestCase):
         self.assertEqual(store.list_locks(), [])
 
     def test_delete_key(self):
-        api, store, _ = _api()
+        api, store = _api()
         row = add_key_row(store, provider="openrouter", deployment="or-1",
                           model="m", priority=1)
         status, body = _call(api, "DELETE", f"/api/admin/keys/{row['id']}", headers=AUTH)
@@ -192,16 +187,16 @@ class TestAdminKeys(unittest.TestCase):
 
 class TestAdminCombosSettings(unittest.TestCase):
     def test_combo_name_must_not_contain_slash(self):
-        api, _, _ = _api()
+        api, _ = _api()
         status, _ = _call(api, "POST", "/api/admin/combos", headers=AUTH, body={
             "name": "bad/name", "steps": ["openrouter/m"], "strategy": "fallback",
         })
         self.assertEqual(status, 400)
 
     def test_combo_upsert_and_delete(self):
-        api, store, _ = _api()
+        api, store = _api()
         status, body = _call(api, "POST", "/api/admin/combos", headers=AUTH, body={
-            "name": "cheap", "steps": ["nvidia/m"], "strategy": "round-robin",
+            "name": "cheap", "steps": ["nvidia_nim/m"], "strategy": "round-robin",
         })
         self.assertEqual(status, 200)
         self.assertEqual(store.get_combo("cheap")["strategy"], "round-robin")
@@ -209,14 +204,14 @@ class TestAdminCombosSettings(unittest.TestCase):
         self.assertTrue(body["deleted"])
 
     def test_paid_fallback_toggle(self):
-        api, store, _ = _api()
+        api, store = _api()
         status, body = _call(api, "POST", "/api/admin/settings", headers=AUTH,
                              body={"paid_fallback_enabled": {"grok": True}})
         self.assertEqual(status, 200)
         self.assertTrue(store.get_setting("paid_fallback_enabled")["grok"])
 
     def test_clear_locks(self):
-        api, store, _ = _api()
+        api, store = _api()
         row = add_key_row(store, provider="openrouter", deployment="or-1",
                           model="m", priority=1)
         store.upsert_lock({
@@ -232,7 +227,7 @@ class TestAdminCombosSettings(unittest.TestCase):
     def test_usage_summary(self):
         from datetime import date as _date
 
-        api, store, _ = _api()
+        api, store = _api()
         row = add_key_row(store, provider="openrouter", deployment="or-1",
                           model="m", priority=1)
         today = _date.today().isoformat()

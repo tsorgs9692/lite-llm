@@ -1,54 +1,45 @@
-"""Supervisor — one process, two servers, one public port.
+"""Supervisor — the production entrypoint: one process, one port.
 
 Render's free web service runs ONE command and exposes ONE port
-($PORT). The gateway needs two processes behind that port:
+($PORT). The gateway IS the API server: it serves the
+OpenAI-compatible endpoints directly (stdlib HTTP server +
+server/upstream.py) and the admin API in-process. There is no
+second process and no subprocess to manage.
 
-  1. LiteLLM Proxy on 127.0.0.1:4000 (the execution engine).
-  2. The gateway server on $PORT (the front door: admin API,
-     router wrapper, auth, proxy).
+History: this used to start a LiteLLM Proxy subprocess on
+127.0.0.1:4000 behind the gateway. LiteLLM was removed
+2026-11-28 — the LiteLLM proxy alone idles at ~533 MB with no
+DB and ~586 MB with Postgres, over the 512 MB Render free tier,
+so the deploy was OOM-killed before LiteLLM ever bound a port.
+The minimal proxy (this process) measures ~40-60 MB. The
+LiteLLM config (litellm_config.yaml) is kept in git for a week
+as a rollback, not in the image.
 
-This module starts LiteLLM as a subprocess, waits for its /health
-(up to 120 s), seeds the env keys into the rotation pool, syncs
-LiteLLM deployments, then serves the gateway in-process. On
-SIGTERM/SIGINT (Render stop/deploy) it terminates LiteLLM and
-exits. LiteLLM's stdout/stderr are inherited so Render's log
-stream shows both.
-
-No process manager, no second service, no cron: the free tier
-allows exactly one web service, and this fits inside it.
+Startup order (what keeps the deploy alive):
+  1. Bind $PORT FIRST — the gateway and its /health answer 200
+     from the first second, so Render never sees "no open ports
+     detected" while startup is still running.
+  2. Seed the env keys into the rotation pool (best effort —
+     Supabase down means serve anyway; the admin can add keys
+     from the panel, and the router just has no keys until the
+     tables exist).
+  3. Serve until SIGTERM/SIGINT (Render stop/deploy), then
+     shut the server down cleanly.
 """
 from __future__ import annotations
 
 import logging
-import os
 import signal
-import subprocess
 import sys
-import time
-import urllib.request
+import threading
 
 from . import seed as seed_module
 from .config import Config, ConfigError
-from .gateway import Gateway, serve
+from .gateway import Gateway, make_server
 from .store import SupabaseStore
 from .supabase_client import SupabaseClient
 
 log = logging.getLogger("lite-llm.supervisor")
-
-LITELLM_PORT = 4000
-STARTUP_WAIT_S = 120
-
-
-def _wait_for_litellm(url: str, timeout_s: int = STARTUP_WAIT_S) -> bool:
-    deadline = time.monotonic() + timeout_s
-    while time.monotonic() < deadline:
-        try:
-            with urllib.request.urlopen(url + "/health", timeout=5) as resp:
-                if resp.status == 200:
-                    return True
-        except Exception:  # noqa: BLE001 — not up yet, keep waiting
-            time.sleep(2)
-    return False
 
 
 def main() -> int:
@@ -62,64 +53,48 @@ def main() -> int:
         log.error("configuration error: %s", exc)
         return 2
 
-    litellm_url = f"http://127.0.0.1:{LITELLM_PORT}"
-    config.litellm_url = litellm_url
+    # Bind $PORT FIRST: the gateway (and its /health) is the
+    # process Render health-checks. Starting it here is what
+    # stops the "no open ports detected" restarts.
+    client = SupabaseClient(
+        config.supabase_url or "",
+        config.supabase_anon_key or "",
+        config.supabase_service_role_key or "",
+        timeout=10,
+    )
+    store = SupabaseStore(client)
+    gateway = Gateway(config, store)
+    server = make_server(gateway)
+    server_thread = threading.Thread(
+        target=server.serve_forever, daemon=True, name="gateway-http"
+    )
+    server_thread.start()
+    log.info("gateway listening on 0.0.0.0:%d (minimal proxy, no LiteLLM)", config.port)
 
-    litellm_cmd = [
-        "litellm",
-        "--config", config.litellm_config,
-        "--port", str(LITELLM_PORT),
-    ]
-    log.info("starting LiteLLM: %s", " ".join(litellm_cmd))
-    litellm_proc = subprocess.Popen(litellm_cmd)  # noqa: S603 — fixed command, no shell
     stopping = {"flag": False}
 
     def _shutdown(signum, _frame):
         stopping["flag"] = True
-        log.info("signal %s received; stopping LiteLLM", signum)
-        litellm_proc.terminate()
+        log.info("signal %s received; stopping gateway", signum)
 
     signal.signal(signal.SIGTERM, _shutdown)
     signal.signal(signal.SIGINT, _shutdown)
 
+    # Seed env keys into the rotation pool (best effort, never fatal).
     try:
-        if not _wait_for_litellm(litellm_url):
-            log.error("LiteLLM did not become healthy within %ds", STARTUP_WAIT_S)
-            litellm_proc.terminate()
-            return 1
-        log.info("LiteLLM is healthy on %s", litellm_url)
+        changed = seed_module.seed_env_keys(store, config.encryption_key)
+        log.info("seeded %d env key(s) into the rotation pool", changed)
+    except Exception:  # noqa: BLE001 — Supabase down: serve anyway
+        log.exception("startup seeding failed (continuing without it)")
 
-        # Seed env keys + sync deployments (best effort, never fatal).
-        client = SupabaseClient(
-            config.supabase_url or "",
-            config.supabase_anon_key or "",
-            config.supabase_service_role_key or "",
-        )
-        store = SupabaseStore(client)
-        try:
-            changed = seed_module.seed_env_keys(store, config.encryption_key)
-            log.info("seeded %d env key(s) into the rotation pool", changed)
-            from .litellm_client import LiteLLMClient
-
-            synced = seed_module.sync_deployments(
-                store,
-                LiteLLMClient(litellm_url, config.litellm_master_key or ""),
-                config.encryption_key,
-            )
-            log.info("synced %d missing LiteLLM deployment(s)", synced)
-        except Exception:  # noqa: BLE001 — Supabase down: serve anyway
-            log.exception("startup seeding failed (continuing without it)")
-
-        gateway = Gateway(config, store)
-        serve(gateway)
+    # Block on the gateway server until a shutdown signal arrives.
+    try:
+        while not stopping["flag"]:
+            server_thread.join(timeout=1)
         return 0
     finally:
-        if litellm_proc.poll() is None:
-            litellm_proc.terminate()
-            try:
-                litellm_proc.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                litellm_proc.kill()
+        server.shutdown()
+        server.server_close()
 
 
 if __name__ == "__main__":

@@ -1,7 +1,7 @@
 """Tests for the router wrapper (server/router.py) with fakes.
 
-No network, no Supabase, no LiteLLM: a MemoryStore plus a
-scripted FakeLiteLLM. These pin the 9Router rules:
+No network, no Supabase, no live provider: a MemoryStore plus a
+scripted FakeUpstream. These pin the 9Router rules:
 fill-first drain, 429 fallback + lock, empty-200 failover,
 request-scoped 4xx never cooling, all-exhausted 503, daily quota.
 """
@@ -9,7 +9,8 @@ import unittest
 
 from ..router import Router
 from .fakes import (
-    FakeLiteLLM,
+    FakeUpstream,
+    TEST_ENCRYPTION_KEY,
     add_key_row,
     ok_completion,
     seeded_store,
@@ -20,7 +21,7 @@ from .fakes import (
 OR_MODEL = "nvidia/nemotron-3-ultra-550b-a55b:free"
 NV_MODEL = "meta/llama-3.2-90b-vision-instruct"
 GM_MODEL = "gemini-2.5-flash"
-KEY = bytes.fromhex("11" * 32)
+KEY = TEST_ENCRYPTION_KEY
 
 
 def _router(store, fake):
@@ -49,7 +50,7 @@ def _three_keys(store):
 
 class TestFillFirst(unittest.TestCase):
     def test_lowest_priority_key_absorbs_everything(self):
-        store, fake = seeded_store(), FakeLiteLLM()
+        store, fake = seeded_store(), FakeUpstream()
         _three_keys(store)
         fake.set_json("or-1", 200, ok_completion("hello"))
         fake.set_json("or-2", 200, ok_completion("from key 2"))
@@ -62,7 +63,7 @@ class TestFillFirst(unittest.TestCase):
         self.assertEqual(store.get_key(store.history[0]["provider_key_id"])["consecutive_use_count"], 1)
 
     def test_round_robin_rotates_after_sticky_limit(self):
-        store, fake = seeded_store(), FakeLiteLLM()
+        store, fake = seeded_store(), FakeUpstream()
         k1, k2, _, _ = _three_keys(store)
         store.update_key(k1["id"], {"last_used_at": "2026-11-28T16:00:00+00:00",
                                     "consecutive_use_count": 3})
@@ -79,7 +80,7 @@ class TestFillFirst(unittest.TestCase):
 
 class TestFallback(unittest.TestCase):
     def test_429_falls_back_and_locks(self):
-        store, fake = seeded_store(), FakeLiteLLM()
+        store, fake = seeded_store(), FakeUpstream()
         k1, k2, _, _ = _three_keys(store)
         fake.set_error("or-1", 429, "rate limit exceeded for this key")
         fake.set_json("or-2", 200, ok_completion("from key 2"))
@@ -97,7 +98,7 @@ class TestFallback(unittest.TestCase):
         self.assertEqual(store.fallback_events_on_day(_date.today()), 1)
 
     def test_empty_200_json_falls_back_and_locks(self):
-        store, fake = seeded_store(), FakeLiteLLM()
+        store, fake = seeded_store(), FakeUpstream()
         k1, k2, _, _ = _three_keys(store)
         fake.set_json("or-1", 200, {"choices": [{"message": {"role": "assistant", "content": ""}}]})
         fake.set_json("or-2", 200, ok_completion("real answer"))
@@ -108,7 +109,7 @@ class TestFallback(unittest.TestCase):
         self.assertEqual(store.list_locks()[0]["provider_key_id"], k1["id"])
 
     def test_empty_200_stream_falls_back_silently(self):
-        store, fake = seeded_store(), FakeLiteLLM()
+        store, fake = seeded_store(), FakeUpstream()
         k1, k2, _, _ = _three_keys(store)
         fake.set_stream("or-1", 200, [b"data: [DONE]\n\n"])
         fake.set_stream("or-2", 200, [sse_chunk("streamed"), b"data: [DONE]\n\n"])
@@ -120,7 +121,7 @@ class TestFallback(unittest.TestCase):
         self.assertEqual(len(store.list_locks()), 1)
 
     def test_request_scoped_400_advances_without_lock(self):
-        store, fake = seeded_store(), FakeLiteLLM()
+        store, fake = seeded_store(), FakeUpstream()
         _three_keys(store)
         fake.set_error("or-1", 400, "context length exceeded")
         fake.set_error("nvidia", 400, "context length exceeded")
@@ -134,7 +135,7 @@ class TestFallback(unittest.TestCase):
     def test_all_keys_locked_returns_503_with_retry_after(self):
         from datetime import datetime, timedelta, timezone
 
-        store, fake = seeded_store(), FakeLiteLLM()
+        store, fake = seeded_store(), FakeUpstream()
         k1, k2, kn, kg = _three_keys(store)
         until = (datetime.now(timezone.utc) + timedelta(minutes=2)).isoformat()
         for key in (k1, k2, kn, kg):
@@ -150,7 +151,7 @@ class TestFallback(unittest.TestCase):
         self.assertEqual(fake.calls, [])  # nothing was attempted
 
     def test_daily_quota_skips_exhausted_key(self):
-        store, fake = seeded_store(), FakeLiteLLM()
+        store, fake = seeded_store(), FakeUpstream()
         k1, k2, _, _ = _three_keys(store)
         # Burn key 1's 50/day in the ledger (dated today, UTC).
         from datetime import date as _date
@@ -172,9 +173,61 @@ class TestFallback(unittest.TestCase):
         self.assertEqual(fake.calls[0][0], "or-2")
 
 
+class TestKeySwitching(unittest.TestCase):
+    """The core requirement: ANY failure on key 1 (429, timeout,
+    empty response) must IMMEDIATELY switch to key 2, then key 3,
+    then the next provider — and the answer must still come back
+    as long as any key works. Only request-scoped errors (400,
+    context overflow) are exempt: the key is never cooled for
+    those, because retrying the same bad request would fail
+    identically."""
+
+    def test_timeout_on_key1_falls_back_to_key2(self):
+        store, fake = seeded_store(), FakeUpstream()
+        k1, k2, _, _ = _three_keys(store)
+        fake.set_unreachable("or-1")  # connect error / timeout
+        fake.set_json("or-2", 200, ok_completion("from key 2"))
+        result = _router(store, fake).handle_chat(_payload())
+        self.assertEqual(result.status, 200)
+        self.assertEqual([c[0] for c in fake.calls], ["or-1", "or-2"])
+        self.assertIn(b"from key 2", result.body)
+        # Key 1 was cooled (30 s transient lock) for the timeout.
+        locks = store.list_locks()
+        self.assertEqual(len(locks), 1)
+        self.assertEqual(locks[0]["provider_key_id"], k1["id"])
+
+    def test_timeout_then_429_then_success_across_providers(self):
+        store, fake = seeded_store(), FakeUpstream()
+        k1, k2, kn, kg = _three_keys(store)
+        fake.set_unreachable("or-1")
+        fake.set_error("or-2", 429, "free-models-per-day")
+        fake.set_json("nvidia", 200, ok_completion("from nvidia"))
+        result = _router(store, fake).handle_chat(_payload())
+        self.assertEqual(result.status, 200)
+        self.assertEqual(
+            [c[0] for c in fake.calls], ["or-1", "or-2", "nvidia"]
+        )
+        self.assertIn(b"from nvidia", result.body)
+        locked = {l["provider_key_id"] for l in store.list_locks()}
+        self.assertEqual(locked, {k1["id"], k2["id"]})
+
+    def test_empty_200_then_timeout_then_success(self):
+        store, fake = seeded_store(), FakeUpstream()
+        k1, k2, kn, kg = _three_keys(store)
+        fake.set_json("or-1", 200, {"choices": [{"message": {"role": "assistant", "content": ""}}]})
+        fake.set_unreachable("or-2")
+        fake.set_json("nvidia", 200, ok_completion("from nvidia"))
+        result = _router(store, fake).handle_chat(_payload())
+        self.assertEqual(result.status, 200)
+        self.assertEqual(
+            [c[0] for c in fake.calls], ["or-1", "or-2", "nvidia"]
+        )
+        self.assertIn(b"from nvidia", result.body)
+
+
 class TestStreamingAndUsage(unittest.TestCase):
     def test_streaming_success_relays_and_records_usage(self):
-        store, fake = seeded_store(), FakeLiteLLM()
+        store, fake = seeded_store(), FakeUpstream()
         _three_keys(store)
         fake.set_stream("or-1", 200, [
             sse_chunk("hel"), sse_chunk("lo"),
@@ -191,7 +244,7 @@ class TestStreamingAndUsage(unittest.TestCase):
         self.assertFalse(store.history[0]["estimated"])
 
     def test_usage_estimated_when_provider_omits_it(self):
-        store, fake = seeded_store(), FakeLiteLLM()
+        store, fake = seeded_store(), FakeUpstream()
         _three_keys(store)
         fake.set_json("or-1", 200, ok_completion("hello"))  # no usage object
         result = _router(store, fake).handle_chat(_payload())
@@ -202,12 +255,12 @@ class TestStreamingAndUsage(unittest.TestCase):
         self.assertGreaterEqual(row["prompt_tokens"], 2000)  # +2000 buffer
 
     def test_unknown_model_404(self):
-        store, fake = seeded_store(), FakeLiteLLM()
+        store, fake = seeded_store(), FakeUpstream()
         result = _router(store, fake).handle_chat(_payload(model="nope"))
         self.assertEqual(result.status, 404)
 
     def test_deferred_strategy_501(self):
-        store, fake = seeded_store(), FakeLiteLLM()
+        store, fake = seeded_store(), FakeUpstream()
         store.upsert_combo({
             "name": "smart-test",
             "steps": ["openrouter/" + OR_MODEL],
@@ -217,7 +270,7 @@ class TestStreamingAndUsage(unittest.TestCase):
         self.assertEqual(result.status, 501)
 
     def test_paid_step_skipped_when_disabled(self):
-        store, fake = seeded_store(), FakeLiteLLM()
+        store, fake = seeded_store(), FakeUpstream()
         k1, _, _, _ = _three_keys(store)
         store.upsert_combo({
             "name": "paid-test",

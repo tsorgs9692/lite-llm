@@ -1,7 +1,8 @@
-"""Router wrapper — the 9Router fallback engine in front of LiteLLM.
+"""Router wrapper — the 9Router fallback engine, calling providers
+directly (server/upstream.py).
 
-LiteLLM owns execution/translation. This module owns everything
-LiteLLM cannot express (docs/fallback-design.md):
+The router owns everything the upstream API cannot express
+(docs/fallback-design.md):
 
   * Two nested loops — inner: ALL keys for one provider, in order;
     outer: the combo (fallback chain) advances only when the inner
@@ -10,7 +11,8 @@ LiteLLM cannot express (docs/fallback-design.md):
     key absorbs everything); round-robin opt-in, sticky limit 3.
   * The error-classification table (server/error_rules.py): 429
     exponential backoff, 401/402/403/404 fixed 2 min, unmatched
-    5xx/timeout 30 s transient, request-scoped 4xx NEVER cools.
+    5xx/timeout/network 30 s transient, request-scoped 4xx NEVER
+    cools.
   * HTTP 200 with empty content triggers fallback (stream peeked
     with a 45 s deadline; nothing is relayed to the client until
     real content is seen).
@@ -20,8 +22,12 @@ LiteLLM cannot express (docs/fallback-design.md):
 Request flow (see ARCHITECTURE.md for the diagram):
   client -> gateway (/v1/chat/completions) -> Router.handle_chat()
     -> resolve combo -> outer loop (steps) -> inner loop (keys)
-    -> LiteLLM per attempt (explicit deployment, master key)
+    -> upstream per attempt (decrypted key, provider's own API)
     -> classify / lock / record usage -> success or next attempt
+
+The router decrypts each key itself (AES-256-GCM, ENCRYPTION_KEY)
+and passes the plaintext only to the upstream call — the key is
+never logged and never leaves the server.
 
 All durable state lives in the Store (Supabase). The only
 in-process state is the hook registry and short-lived request
@@ -36,15 +42,17 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
 from . import hooks as request_hooks
+from . import crypto
 from .error_rules import (
     Classification,
     classify,
     is_daily_cap_error,
 )
-from .litellm_client import ChatResponse, LiteLLMClient, LiteLLMError
 from .locks import backoff_ms, format_retry_after, is_locked, lock_duration_ms, lock_until
+from .providers import PROVIDERS, resolve_chat_endpoint
 from .quota import is_exhausted, utc_today
 from .store import Store, utc_today as store_utc_today
+from .upstream import ChatResponse, UpstreamClient, UpstreamError
 
 log = logging.getLogger("lite-llm.router")
 
@@ -81,13 +89,13 @@ class Router:
     def __init__(
         self,
         store: Store,
-        litellm: LiteLLMClient,
+        upstream: UpstreamClient,
         encryption_key: bytes,
         *,
         default_combo: str = "chat",
     ) -> None:
         self.store = store
-        self.litellm = litellm
+        self.upstream = upstream
         self.encryption_key = encryption_key
         self.default_combo = default_combo
 
@@ -315,26 +323,67 @@ class Router:
         if not deployment:
             return _AttemptOutcome(
                 kind="provider_exhausted",
-                error_text=f"key {key.get('label')} has no LiteLLM deployment registered",
+                error_text=f"key {key.get('label')} has no deployment name registered",
+            )
+        # The router decrypts the key itself now (LiteLLM used to hold
+        # it). A row whose ciphertext cannot be decrypted is dead —
+        # skip the provider without burning a request on it.
+        try:
+            api_key = crypto.decrypt_key(key["encrypted_key"], self.encryption_key)
+        except crypto.DecryptError:
+            return _AttemptOutcome(
+                kind="provider_exhausted",
+                error_text=(
+                    f"key {key.get('label')} cannot be decrypted — "
+                    "re-add it in the admin panel"
+                ),
             )
         try:
+            api_base, bare_model, auth_header = resolve_chat_endpoint(
+                provider, model, key.get("meta") or {}
+            )
+        except ValueError as exc:
+            return _AttemptOutcome(kind="provider_exhausted", error_text=str(exc))
+        try:
             if stream:
-                status, _headers, chunks = self.litellm.chat_completions(
-                    deployment, body, stream=True
+                status, _headers, chunks = self.upstream.chat_completions(
+                    deployment=deployment, provider=provider, model=bare_model,
+                    api_key=api_key, api_base=api_base, auth_header=auth_header,
+                    payload=body, stream=True,
                 )
                 return self._handle_stream_attempt(provider, model, key, body, status, chunks)
-            response = self.litellm.chat_completions(deployment, body, stream=False)
+            response = self.upstream.chat_completions(
+                deployment=deployment, provider=provider, model=bare_model,
+                api_key=api_key, api_base=api_base, auth_header=auth_header,
+                payload=body, stream=False,
+            )
             assert isinstance(response, ChatResponse)
             return self._handle_json_attempt(provider, model, key, body, response)
-        except LiteLLMError as exc:
-            # LiteLLM itself is unreachable: a local failure, not an
-            # upstream one. Do NOT cool the key; fail fast.
-            log.error("LiteLLM unreachable during %s attempt: %s", provider, exc)
+        except UpstreamError as exc:
+            # The provider could not be reached at all (connect error,
+            # DNS, timeout, dropped stream): a per-key transient
+            # failure. Record it, lock this (provider, model, key)
+            # for 30 s, and move to the NEXT key — never retry the
+            # same key for this request. This is the core rule: ANY
+            # failure switches keys; the answer still comes back as
+            # long as any key works.
+            log.error("upstream unreachable during %s attempt: %s", provider, exc)
+            classification = Classification(
+                action="transient", cooldown_ms=30_000, reason="upstream unreachable"
+            )
+            self._record_failure(
+                provider, model, key, body, 504, str(exc),
+                classification=classification, error_type="upstream",
+            )
+            self._apply_lock_only(
+                provider, model, key, 30_000, "upstream unreachable",
+                backoff_level=None,
+            )
             return _AttemptOutcome(
                 kind="fallback",
-                error_text=f"gateway execution engine unreachable: {exc}",
-                status=502,
-                classification=Classification(action="transient", cooldown_ms=0, reason="litellm unreachable"),
+                error_text=f"upstream unreachable: {exc}",
+                status=504,
+                classification=classification,
             )
 
     def _handle_json_attempt(
@@ -433,13 +482,28 @@ class Router:
                     break
                 if time.monotonic() > deadline:
                     break
-        except LiteLLMError as exc:
-            log.error("LiteLLM stream broke during %s attempt: %s", provider, exc)
+        except UpstreamError as exc:
+            # The stream dropped mid-peek: same rule as a connect
+            # failure — record it, lock this key 30 s, fall back to
+            # the next key. The client saw nothing yet, so the
+            # fallback is silent.
+            log.error("upstream stream broke during %s attempt: %s", provider, exc)
+            classification = Classification(
+                action="transient", cooldown_ms=30_000, reason="upstream unreachable"
+            )
+            self._record_failure(
+                provider, model, key, body, 504, str(exc),
+                classification=classification, error_type="upstream",
+            )
+            self._apply_lock_only(
+                provider, model, key, 30_000, "upstream unreachable",
+                backoff_level=None,
+            )
             return _AttemptOutcome(
                 kind="fallback",
-                error_text=f"gateway execution engine unreachable: {exc}",
-                status=502,
-                classification=Classification(action="transient", cooldown_ms=0, reason="litellm unreachable"),
+                error_text=f"upstream unreachable: {exc}",
+                status=504,
+                classification=classification,
             )
 
         if not seen_content:

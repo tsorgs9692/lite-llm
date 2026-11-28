@@ -21,9 +21,9 @@
 --   API with the service-role key (server-side only). A table with RLS
 --   off would stream everything to any client subscriber; never enable
 --   Realtime on provider_keys.
--- * LiteLLM's own tables (models, credentials, virtual keys, spend
---   logs) are created by LiteLLM itself via STORE_MODEL_IN_DB — they
---   are NOT in this migration.
+-- * No LiteLLM tables: LiteLLM was removed 2026-11-28; the gateway
+--   stores nothing in Postgres directly — all state is these tables,
+--   reached over PostgREST with the service-role key.
 
 -- ---------------------------------------------------------------------------
 -- provider_keys: the rotation pool. One row per upstream key, all providers.
@@ -151,15 +151,19 @@ create table if not exists public.combos (
   id uuid primary key default gen_random_uuid(),
   name text not null unique
     check (name ~ '^[A-Za-z0-9_.\-]+$'),
-  steps jsonb not null default '[]'::jsonb,  -- ordered ["openrouter/<model>", "nvidia/<model>", ...]
+  steps jsonb not null default '[]'::jsonb,  -- ordered ["openrouter/<model>", "nvidia_nim/<model>", ...]
   strategy text not null default 'fallback'
     check (strategy in ('fallback', 'round-robin', 'smart', 'fusion')),
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now()
 );
 -- The default free-first chain (matches litellm_config.yaml fallbacks).
+-- NOTE (2026-11-28): the NVIDIA step MUST use the provider slug
+-- "nvidia_nim" (not "nvidia") — the router splits each step on the
+-- first "/" and looks up keys by that slug; "nvidia/..." matched
+-- no provider, so the NVIDIA leg was silently never tried.
 insert into public.combos (name, steps, strategy) values
-  ('chat', '["openrouter/nvidia/nemotron-3-ultra-550b-a55b:free", "nvidia/meta/llama-3.2-90b-vision-instruct", "gemini/gemini-2.5-flash"]'::jsonb, 'fallback')
+  ('chat', '["openrouter/nvidia/nemotron-3-ultra-550b-a55b:free", "nvidia_nim/meta/llama-3.2-90b-vision-instruct", "gemini/gemini-2.5-flash"]'::jsonb, 'fallback')
 on conflict (name) do nothing;
 
 -- ---------------------------------------------------------------------------

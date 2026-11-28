@@ -16,8 +16,8 @@
 --   no default admin and no default password).
 -- * provider_keys.meta / .model / .litellm_deployment — the router
 --   needs to know, per key, which upstream model it serves and
---   which LiteLLM deployment name to call. Custom providers keep
---   their base URL + display name in meta.
+--   which deployment name identifies it (shown in /v1/models).
+--   Custom providers keep their base URL + display name in meta.
 --
 -- RLS: ON for every new table, NO policies for anon/authenticated
 -- (same rule as 001). Only the service-role key — server-side only

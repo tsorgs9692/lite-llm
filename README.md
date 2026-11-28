@@ -24,7 +24,7 @@ admin panel is for the owner only. Never make it public.
 
 | Layer | Choice | Free tier |
 |---|---|---|
-| Gateway engine | **LiteLLM Proxy** (pinned version + image digest — see Dockerfile) | MIT; native OpenRouter, NVIDIA NIM, Gemini, Grok + generic custom-provider path; declarative fallbacks; Admin UI; virtual keys |
+| Gateway engine | **Minimal proxy** (stdlib Python + `cryptography` only, ~32 MB RSS) | Direct OpenAI-compatible calls to OpenRouter, NVIDIA NIM, Gemini (OpenAI-compat endpoint), Grok + generic custom-provider path; fallback engine is our own router (`server/router.py`) |
 | Host | **Render Blueprint** (`render.yaml`) — 1 free web service + 1 free static site | 512 MB RAM, 750 instance-hours/month pooled (ONE service only), spins down after 15 min idle (~30–60 s wake), no card |
 | Database + Auth | **Supabase Free** (Postgres + Auth) | 500 MB DB, 50,000 Auth MAU, no card; project pauses after 1 week idle (daily health-check keeps it awake) |
 | Key storage | App-layer **AES-256-GCM** (`ENCRYPTION_KEY` in backend env only) | Supabase never sees a plaintext key |
@@ -92,9 +92,13 @@ admin panel is for the owner only. Never make it public.
    Gemini: quota check; Grok: `GET /v1/models` — also reveals
    whether credits exist). Invalid key → rejected, nothing stored.
 3. The key joins rotation immediately — no restart, no redeploy.
-4. The one central key is issued from LiteLLM (`/ui` → Virtual Keys,
-   or `POST /key/generate` with the master key). Clients use it as
+4. The one central key is the value of the `LITELLM_MASTER_KEY` env
+   var (Render dashboard → Environment; the name is kept so the
+   Render env contract does not change). Clients use it as
    `Authorization: Bearer <central-key>` with `model: "chat"`.
+   There is no separate virtual-key system any more: LiteLLM was
+   removed 2026-11-28 (its proxy alone idles over the 512 MB
+   Render free tier — see "How the gateway is wired" below).
 
 ### 4. Use it
 
@@ -111,22 +115,35 @@ Works with AntiGravity's custom-provider setting too (base URL +
 central key). Note: the gateway sleeps after 15 min idle on Render
 free — the first request after that takes ~30–60 s.
 
-## How the gateway is wired (one service, two processes)
+## How the gateway is wired (one service, one process)
 
 Render free gives ONE web service, so the admin backend and the
-router run **inside the same service as LiteLLM** — there is no
-second web service, worker or cron job. The container's entrypoint
-is the supervisor (`python3 -m server.supervisor`, see
-`Dockerfile`): it starts LiteLLM on `127.0.0.1:4000` and serves the
-gateway (router + admin backend) on `$PORT`. The gateway is the
-front door — every client request arrives there first:
+router run **inside the same service as the upstream client** —
+there is no second web service, worker or cron job. The
+container's entrypoint is the supervisor (`python3 -m
+server.supervisor`, see `Dockerfile`): it binds `$PORT`
+immediately and serves the gateway (router + admin backend +
+direct upstream calls). The gateway is the front door — every
+client request arrives there first:
 
 ```
 client --> gateway ($PORT) --> router (fallback engine, Supabase state)
-                              --> LiteLLM (127.0.0.1:4000) --> upstream
+                              --> upstream provider API (direct, per key)
            gateway ($PORT) --> /api/admin/* (thin admin backend)
-           gateway ($PORT) --> everything else: reverse-proxy to LiteLLM
+           gateway ($PORT) --> everything else: 404 JSON
 ```
+
+Why the minimal proxy and not LiteLLM: the LiteLLM Proxy was
+the original engine, but it idles at ~533 MB with no DB and
+~586 MB with Postgres — over the 512 MB Render free tier — so
+the deploy was OOM-killed before LiteLLM ever bound a port
+(2026-11-28). The minimal proxy measures ~32 MB RSS, keeps the
+same fallback engine, admin API and Supabase storage, and drops
+only LiteLLM's extras: its `/ui`, virtual keys/budgets/spend UI,
+100+ provider normalisation, Prometheus/callbacks and MCP
+gateway. None of those is needed for a single private user.
+`litellm_config.yaml` is kept in git for a week as a rollback,
+not in the image.
 
 Why a sidecar-in-one-service and not a separate service: the free
 tier's 750 hours/month are pooled across services, a second service
@@ -137,15 +154,12 @@ request data-flow and extension points: [`ARCHITECTURE.md`](ARCHITECTURE.md).
 ### Local development
 
 ```bash
-# 1. A LiteLLM to talk to (needs only the config + master key):
-LITELLM_MASTER_KEY=sk-test litellm --config litellm_config.yaml --port 4001
-
-# 2. The gateway, in-memory store (no Supabase, no secrets needed):
-LITELLM_URL=http://127.0.0.1:4001 python3 -m server.gateway_dev
+# 1. The gateway, in-memory store (no Supabase, no secrets needed):
+python3 -m server.gateway_dev
 #    -- or with Supabase: set SUPABASE_URL + SUPABASE_ANON_KEY +
 #       SUPABASE_SERVICE_ROLE_KEY + ENCRYPTION_KEY (64 hex chars).
 
-# 3. Tests (no network, no Supabase, no LiteLLM):
+# 2. Tests (no network, no Supabase, no live provider):
 python3 -m unittest discover -s server/tests -t .
 ```
 
@@ -165,8 +179,7 @@ the code. Short version:
   **Request-scoped 4xx (400, context overflow, bad param) never cools
   the key** — the chain advances, but the key stays healthy.
 - **HTTP 200 with empty content also triggers fallback** (stream is
-  peeked for real content). LiteLLM does not do this natively — the
-  router wrapper does.
+  peeked for real content before anything is relayed).
 - **Cooldowns are per-model locks**, not per-account: one bad model
   never blocks the whole key.
 - **Quota is counted by us** (`usage_ledger`): OpenRouter/NVIDIA/Gemini
@@ -184,12 +197,11 @@ custom-provider form, and the paid-fallback toggle. The **Test** and
 enable/disable buttons are wired to `POST /api/admin/keys/{id}/test`
 and `/toggle`.
 
-**Status: built and unit-tested (64 tests, see `server/tests/`), but
+**Status: built and unit-tested (66 tests, see `server/tests/`), but
 UNTESTED against a live deployment.** The `/api/admin/*` endpoints
 are served by the gateway's thin admin layer (`server/admin_api.py`,
 JWT + admins-table check on every call; plaintext keys are never
-returned — `key_last4` only). LiteLLM's own `/ui` also works for
-models/credentials/virtual keys.
+returned — `key_last4` only).
 
 ## Honest risks — read before taking friends' keys
 
@@ -268,9 +280,11 @@ experiment, do that instead.
 README.md                  this file
 ARCHITECTURE.md            layers, data-flow, where each 9Router rule lives,
                            how to add a provider/model/rule, free-tier limits
-litellm_config.yaml        LiteLLM Proxy config (models, fallbacks, router settings)
+litellm_config.yaml        INERT since 2026-11-28 (LiteLLM removed);
+                           kept in git for a week as a rollback only
 render.yaml                Render Blueprint: free web service + static site
-Dockerfile                 LiteLLM container + gateway server (pin exact version + digest!)
+Dockerfile                 python:3.12-slim + gateway server (pip install
+                           cryptography only)
 .env.example               every variable as a placeholder (never commit .env)
 supabase/migrations/       001_gateway.sql — provider_keys, model_locks,
                            usage_history, usage_ledger, combos, admin_settings
@@ -278,12 +292,13 @@ supabase/migrations/       001_gateway.sql — provider_keys, model_locks,
 server/                    gateway server (stdlib + cryptography only):
                            gateway.py (front door), supervisor.py (entrypoint),
                            gateway_dev.py (local dev), router.py (fallback
-                           engine), admin_api.py, providers.py, error_rules.py,
+                           engine), upstream.py (direct provider calls),
+                           admin_api.py, providers.py, error_rules.py,
                            quota.py, locks.py, store.py, supabase_client.py,
-                           litellm_client.py, crypto.py, config.py, seed.py,
+                           crypto.py, config.py, seed.py,
                            hooks.py (phase-2 extension point), tests/
 admin/                     private admin SPA (config.js, index.html, app.js)
-docs/fallback-design.md    9Router-derived routing rules LiteLLM can't express
+docs/fallback-design.md    9Router-derived routing rules the router implements
 .gitignore                 .env, node_modules, dist, *.db, ...
 ```
 

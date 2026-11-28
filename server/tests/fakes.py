@@ -1,4 +1,4 @@
-"""Test fakes: a scripted LiteLLM and a stub Supabase Auth.
+"""Test fakes: a scripted upstream client and a stub Supabase Auth.
 
 These implement the same interfaces as the production clients so
 the router and admin API can be exercised with no network and no
@@ -8,26 +8,29 @@ from __future__ import annotations
 
 import json
 
-from ..litellm_client import ChatResponse
+from .. import crypto
 from ..store import MemoryStore
+from ..upstream import ChatResponse, UpstreamError
+
+# The encryption key every test fake uses. The router is built
+# with this same key, so add_key_row() ciphertext decrypts.
+TEST_ENCRYPTION_KEY = bytes.fromhex("11" * 32)
 
 
-class FakeLiteLLM:
-    """Scripted LiteLLM.
+class FakeUpstream:
+    """Scripted upstream client (stands in for server/upstream.py).
 
     Register responses per deployment:
       fake.set_json("or-1", 200, {"choices": [...], "usage": {...}})
       fake.set_stream("or-1", 200, [b"data: {...}\n\n", ...])
       fake.set_error("or-1", 429, {"error": {"message": "rate limit"}})
+      fake.set_unreachable("or-1")  # connect error / timeout
     Every call is recorded in fake.calls as (deployment, payload).
     """
 
     def __init__(self) -> None:
         self.scripts: dict[str, tuple] = {}
         self.calls: list[tuple[str, dict]] = []
-        self.valid_tokens: set[str] = {"central-key"}
-        self.deployments: set[str] = set()
-        self.created_deployments: list[dict] = []
 
     def set_json(self, deployment: str, status: int, body: dict) -> None:
         self.scripts[deployment] = ("json", status, body)
@@ -42,11 +45,28 @@ class FakeLiteLLM:
             {"error": {"message": message, "type": "upstream_error", "code": status}},
         )
 
-    def chat_completions(self, deployment: str, payload: dict, *, stream: bool):
+    def set_unreachable(self, deployment: str) -> None:
+        """This deployment raises UpstreamError (timeout / no response)."""
+        self.scripts[deployment] = ("unreachable", 0, None)
+
+    def chat_completions(
+        self,
+        *,
+        deployment: str,
+        provider: str,
+        model: str,
+        api_key: str,
+        api_base: str,
+        auth_header: str = "bearer",
+        payload: dict,
+        stream: bool = False,
+    ):
         self.calls.append((deployment, dict(payload)))
         kind, status, data = self.scripts.get(
             deployment, ("json", 404, {"error": {"message": "deployment not found"}})
         )
+        if kind == "unreachable":
+            raise UpstreamError(f"{provider}/{deployment}: simulated timeout")
         if stream:
             if kind == "stream":
                 return status, {"Content-Type": "text/event-stream"}, iter(list(data))
@@ -57,26 +77,6 @@ class FakeLiteLLM:
             body = b"".join(data)
             return ChatResponse(status, {}, body)
         return ChatResponse(status, {}, json.dumps(data).encode("utf-8"))
-
-    def probe_key(self, token: str) -> bool:
-        return token in self.valid_tokens
-
-    def list_models(self) -> list[dict]:
-        return [{"id": d} for d in sorted(self.deployments)]
-
-    def create_deployment(self, deployment, *, model, api_key, api_base=None) -> bool:
-        self.deployments.add(deployment)
-        self.created_deployments.append(
-            {"deployment": deployment, "model": model, "api_base": api_base}
-        )
-        return True
-
-    def delete_deployment(self, deployment: str) -> bool:
-        self.deployments.discard(deployment)
-        return True
-
-    def health(self) -> bool:
-        return True
 
 
 class FakeSupabase:
@@ -106,7 +106,7 @@ def seeded_store() -> MemoryStore:
             "name": "chat",
             "steps": [
                 "openrouter/nvidia/nemotron-3-ultra-550b-a55b:free",
-                "nvidia/meta/llama-3.2-90b-vision-instruct",
+                "nvidia_nim/meta/llama-3.2-90b-vision-instruct",
                 "gemini/gemini-2.5-flash",
             ],
             "strategy": "fallback",
@@ -130,13 +130,23 @@ def add_key_row(
     priority: int = 1,
     daily_limit: int | None = 50,
     label: str = "test",
+    plaintext: str | None = None,
 ) -> dict:
-    """Insert a provider_keys row with a dummy ciphertext."""
+    """Insert a provider_keys row with a REAL ciphertext.
+
+    The router decrypts every key before calling the upstream
+    (LiteLLM used to hold the keys), so the dummy ``b"\\x00" * 40``
+    from the LiteLLM era would fail decryption here. The plaintext
+    is encrypted with TEST_ENCRYPTION_KEY — the same key the
+    router tests build their Router with.
+    """
     return store.insert_key(
         {
             "provider": provider,
             "label": label,
-            "encrypted_key": b"\x00" * 40,  # dummy — router never decrypts
+            "encrypted_key": crypto.encrypt_key(
+                plaintext or f"sk-test-{deployment}", TEST_ENCRYPTION_KEY
+            ),
             "key_last4": "test",
             "priority": priority,
             "is_active": True,

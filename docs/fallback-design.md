@@ -1,22 +1,30 @@
-# Fallback design — what LiteLLM does, and what the router wrapper must add
+# Fallback design — the router's rules (what the router must implement)
 #
 # Source: 9Router reverse-engineering report
 # (`research_notes/openrouter-key-gateway-free-20261128-1033/9router-learnings.md`,
-# §3 routing engine, §8 rebuild spec, §9 checklist). LiteLLM owns
-# execution/translation; the thin router layer in front of it (or custom
-# LiteLLM Router callbacks) owns auth, combo expansion, key selection,
-# error classification and the usage ledger.
+# §3 routing engine, §8 rebuild spec, §9 checklist). The router
+# (`server/router.py`) owns auth-adjacent routing: combo expansion,
+# key selection, error classification and the usage ledger, and calls
+# each provider's own API directly (`server/upstream.py`).
+#
+# NOTE (2026-11-28): this doc was written when LiteLLM was the
+# execution engine; LiteLLM has since been REMOVED (its proxy alone
+# idled over the 512 MB Render free tier). Where the body below says
+# "LiteLLM does X / cannot do Y", read it as the historical contrast
+# the rules were designed against — the router now implements all of
+# it directly. The RULES themselves are unchanged and still the spec
+# of record.
 #
 # IMPLEMENTATION STATUS (2026-11-28): this spec is now BUILT in
 # `server/` — see ARCHITECTURE.md for the map from each rule to its
-# module. The router wrapper is `server/router.py` (with
+# module. The router is `server/router.py` (with
 # `server/error_rules.py` as the classification table, `server/quota.py`
 # and `server/locks.py` for counters and locks), the admin backend is
-# `server/admin_api.py`, and the whole thing is exercised by 64 unit
+# `server/admin_api.py`, and the whole thing is exercised by 66 unit
 # tests in `server/tests/` (fakes only — no network, no Supabase, no
-# LiteLLM) plus an end-to-end HTTP smoke test. The rules below are
-# still the spec of record; if code and doc ever disagree, the tests
-# decide and the doc must be fixed.
+# live provider) plus a local end-to-end HTTP test (`/tmp/e2e_local.py`).
+# The rules below are still the spec of record; if code and doc ever
+# disagree, the tests decide and the doc must be fixed.
 
 ## 1. Two nested loops (not one)
 

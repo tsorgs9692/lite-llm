@@ -14,16 +14,27 @@ or a new admin feature must slot in without touching the engine.
 
 ```
 client --(central key)--> gateway ($PORT) --> router (fallback engine)
-                                            --> LiteLLM (127.0.0.1:4000)
-                                            --> upstream provider
+                                            --> upstream provider (direct)
 ```
 
 The gateway is the front door and owns **auth, routing, quota and
-locks**. LiteLLM owns **execution and translation** (one upstream
-API shape → one OpenAI-shaped response). Supabase owns **all state**:
-keys, locks, counters, combos, settings. Nothing about rotation,
-quota or locks lives in process memory — Render free sleeps and
-restarts, and memory does not survive either.
+locks**. The upstream client (`server/upstream.py`) owns **execution**:
+one direct HTTPS call per attempt to the provider's own
+OpenAI-compatible API. Supabase owns **all state**: keys, locks,
+counters, combos, settings. Nothing about rotation, quota or locks
+lives in process memory — Render free sleeps and restarts, and
+memory does not survive either.
+
+> LiteLLM was the original execution engine and was removed
+> 2026-11-28: the LiteLLM proxy alone idles at ~533 MB with no DB
+> and ~586 MB with Postgres — over the 512 MB Render free tier —
+> so the deploy was OOM-killed before LiteLLM ever bound a port.
+> The minimal proxy measures ~32 MB RSS. What was lost with it:
+> LiteLLM's `/ui`, virtual keys/budgets/spend UI, 100+ provider
+> normalisation, Prometheus/callbacks and the MCP gateway — none
+> needed for a single private user. The central key is now the
+> `LITELLM_MASTER_KEY` env value (name kept so the Render env
+> contract does not change), compared locally.
 
 ## 1. Layers
 
@@ -31,7 +42,7 @@ restarts, and memory does not survive either.
 ┌─────────────────────────────────────────────────────────────────┐
 │  gateway.py  — front door (ThreadingHTTPServer on $PORT)        │
 │    /health · /api/admin/* · POST /v1/chat/completions           │
-│    GET /v1/models · reverse-proxy to LiteLLM (everything else)  │
+│    GET /v1/models · 404 JSON (everything else)                  │
 ├─────────────────────────────────────────────────────────────────┤
 │  admin_api.py — thin admin backend (/api/admin/*)               │
 │    Auth: GoTrue JWT verify + admins table. Plaintext keys are   │
@@ -41,7 +52,7 @@ restarts, and memory does not survive either.
 │  engine (two nested loops)│  (data, not branches): base_url,  │
 │  + hooks.py (phase-2      │  auth header, validate URL,       │
 │  request hooks)           │  default model, daily limit,      │
-│                           │  reset clock, litellm prefix      │
+│                           │  reset clock                      │
 ├───────────┬───────────────┼─────────────────────────────────────┤
 │ error_    │ quota.py      │ locks.py — backoff ladder,        │
 │ rules.py  │ (per-key      │ is_locked, Retry-After format     │
@@ -53,13 +64,13 @@ restarts, and memory does not survive either.
 │  store.py — Store interface: SupabaseStore (prod) /            │
 │  MemoryStore (dev + tests). bytea as \x... hex at the boundary. │
 │  supabase_client.py — stdlib-urllib PostgREST + GoTrue client.  │
-│  litellm_client.py — LiteLLM boundary: chat, probe, models,     │
-│  create/delete deployment, health.                              │
+│  upstream.py — direct provider calls: chat, stream, errors.    │
+│                                                              │
 ├─────────────────────────────────────────────────────────────────┤
-│  supervisor.py — production entrypoint: starts LiteLLM on       │
-│  127.0.0.1:4000, waits for /health, seeds env keys, syncs       │
-│  deployments, serves the gateway, kills LiteLLM on exit.       │
+│  supervisor.py — production entrypoint: binds $PORT, seeds env │
+│  keys, serves the gateway until SIGTERM/SIGINT.                 │
 │  gateway_dev.py — dev entrypoint (gateway only, MemoryStore).   │
+│  seed.py — env-key seeding (idempotent).                        │
 │  seed.py — env-key seeding + deployment sync (idempotent).      │
 │  config.py — env config, fail-fast validation.                  │
 └─────────────────────────────────────────────────────────────────┘
@@ -72,16 +83,16 @@ restarts, and memory does not survive either.
 
 | Layer | Knows about | Never knows about |
 |---|---|---|
-| `gateway.py` | HTTP, central-key probe, routing dispatch | providers, error tables |
-| `router.py` | combos, key ordering, attempt loop, usage | HTTP, Supabase SQL, LiteLLM internals |
+| `gateway.py` | HTTP, central-key auth, routing dispatch | providers, error tables |
+| `router.py` | combos, key ordering, attempt loop, usage | HTTP, Supabase SQL, upstream internals |
 | `error_rules.py` | status + text → action + cooldown | providers, keys, storage |
 | `providers.py` | one provider's shape + limits | routing, storage |
 | `store.py` | tables, in the shape the layers above need | HTTP, providers |
-| `litellm_client.py` | LiteLLM's HTTP API | providers, routing |
+| `upstream.py` | one provider's HTTP API | providers, routing |
 
 A layer is replaced by changing its module, not the callers. The
-router calls `store` and `litellm` through narrow interfaces; tests
-substitute fakes for both (`server/tests/fakes.py`).
+router calls `store` and `upstream` through narrow interfaces;
+tests substitute fakes for both (`server/tests/fakes.py`).
 
 ## 2. Request data-flow
 
@@ -89,11 +100,12 @@ substitute fakes for both (`server/tests/fakes.py`).
 
 ```
 1. POST /v1/chat/completions, Authorization: Bearer <central-key>
-2. gateway.py probes the key: LiteLLM GET /v1/models with that token.
-   200 → valid (cached 60 s, in-memory — a probe cache, NOT routing
-   state; losing it only costs one extra probe). 401 → 401, stop.
-   The router is only ever called with a VALID client key, so a 401
-   during execution can never be confused with a bad central key.
+2. gateway.py validates the key locally: constant-time compare
+   against the `LITELLM_MASTER_KEY` env value (the central key).
+   No probe, no cache — the comparison costs nothing. 401 → 401,
+   stop. The router is only ever called with a VALID client key,
+   so a 401 during execution can never be confused with a bad
+   central key.
 3. router.handle_chat(payload):
    a. Resolve the model: "chat" (or any combo name) → combo rows from
       Supabase (`combos` table); "provider/model" → a one-step combo.
@@ -108,8 +120,12 @@ substitute fakes for both (`server/tests/fakes.py`).
       when it is locked (model_locks) or its daily quota is exhausted
       (usage_ledger, counted by us — providers expose no countdown).
    d. Per attempt: request hooks run first (phase-2 extension point;
-      empty by default, fail-open), then LiteLLM is called with the
-      MASTER key and the deployment name.
+      empty by default, fail-open), then the router decrypts the
+      key (AES-256-GCM) and calls the provider's own API directly
+      (server/upstream.py) with that key and the bare model id.
+      A transport failure (connect error, timeout, dropped stream)
+      is a per-key transient failure: record it, lock the key
+      30 s, move to the next key.
       - JSON response: if the content is empty → empty-200 failover
         (30 s transient lock, move on). Else record usage and return.
       - Streaming response: peek up to 45 s for the first real content
@@ -145,19 +161,18 @@ substitute fakes for both (`server/tests/fakes.py`).
    Empty admins table → 403 with a setup hint (register the admin
    user in SQL — see README §1).
 3. The handler runs against the store; plaintext keys are encrypted
-   (AES-256-GCM, ENCRYPTION_KEY from env) before insert, and a
-   LiteLLM deployment is registered with the plaintext key over
-   localhost only. Responses carry key_last4, never the key.
+   (AES-256-GCM, ENCRYPTION_KEY from env) before insert. No
+   registration step exists: the router resolves store rows at
+   request time, so the key joins the rotation immediately.
+   Responses carry key_last4, never the key.
 ```
 
 ### Everything else
 
 Any path that is not `/health`, `/api/admin/*`, `/v1/chat/completions`
-or `/v1/models` is reverse-proxied to LiteLLM with the client's auth
-(token replaced by the master key). This is how LiteLLM's `/ui` and
-its management APIs stay reachable. **Caveat (documented, deliberate):**
-proxy traffic bypasses the router's rules — it is a management path,
-not a client path. Clients must use `/v1/chat/completions`.
+or `/v1/models` returns a 404 JSON error. There is no proxy and no
+management UI any more (LiteLLM's `/ui` went away with LiteLLM).
+Clients must use `/v1/chat/completions`.
 
 ## 3. Where each 9Router rule lives
 
@@ -167,7 +182,7 @@ not a client path. Clients must use `/v1/chat/completions`.
 |---|---|---|
 | Two nested loops (per-provider key loop inside cross-provider combo loop) | `router.py` `_run_combo` (outer) + `_run_provider` (inner) | Combos are rows in `combos`; a `provider/model` string is a one-step combo. |
 | Error-classification table (text rules first, then status) | `error_rules.py` — `TEXT_RULES`, `STATUS_RULES` (data, not branches) | 429 → exponential backoff (2 s base, 5 min cap, 15 levels); 401/402/403/404 → fixed 2 min; unmatched 5xx/timeout → 30 s transient; request-scoped 4xx (400, context overflow) → never cools. |
-| HTTP 200 with empty content triggers fallback | `router.py` `_handle_json_attempt` + `_handle_stream_attempt` (45 s peek, nothing relayed until real content) | 30 s transient lock. LiteLLM cannot express this — the wrapper does. |
+| HTTP 200 with empty content triggers fallback | `router.py` `_handle_json_attempt` + `_handle_stream_attempt` (45 s peek, nothing relayed until real content) | 30 s transient lock. |
 | Cooldowns are per-model locks | `model_locks` table via `store.py`; `locks.py` ladder | Lock key = (provider, model, provider_key_id). One bad model never blocks the whole key. |
 | No generic quota/reset countdown exists | `quota.py` + `usage_ledger` | We count usage ourselves. OpenRouter reset 00:00 UTC = 05:30 IST (computed, not polled); Gemini midnight Pacific; NVIDIA has no daily cap. |
 | Fill-first sequential drain (default), sticky round-robin opt-in | `router.py` `_order_keys` + `consecutive_use_count` in `provider_keys` | Round-robin is per-provider (`provider_strategies` setting), sticky limit 3. |
@@ -181,8 +196,10 @@ not a client path. Clients must use `/v1/chat/completions`.
 ### A new provider
 
 1. Add one entry to `PROVIDERS` in `server/providers.py`: `base_url`,
-   `auth_header`, `validate_url`, `default_model`, `litellm_prefix`,
-   `daily_limit`, `reset_clock`. No other file changes.
+   `chat_base_url` (only if chat goes to a different base than the
+   native API, e.g. Gemini's OpenAI-compat endpoint), `auth_header`,
+   `validate_url`, `default_model`, `daily_limit`, `reset_clock`.
+   No other file changes.
 2. If the provider needs a non-standard validate call, add a branch
    in `validate_key` (same file) — that is the only place provider
    HTTP shapes live.
@@ -196,9 +213,8 @@ not a client path. Clients must use `/v1/chat/completions`.
 
 ### A new model
 
-- Add the model to the combo steps (admin panel or `combos` table),
-  or to `litellm_config.yaml` if it should also be a direct LiteLLM
-  model. No code change. A model inherits its provider's rules;
+- Add the model to the combo steps (admin panel or `combos` table).
+  No code change. A model inherits its provider's rules;
   locks are per-model, so a new model starts unlocked.
 
 ### A new fallback rule
@@ -250,7 +266,7 @@ caught and the original body is dispatched untouched (fail-open).
 
 | Limit | Value | How the design respects it |
 |---|---|---|
-| Render free web service | 512 MB RAM, 750 instance-hours/month pooled, sleeps after 15 min idle | **One service only** — the gateway runs inside the LiteLLM container (supervisor), not as a second service. No worker, no cron job, no background thread except LiteLLM itself. The gateway is stdlib-only + `cryptography` (small RSS); LiteLLM is the memory-heavy part. |
+| Render free web service | 512 MB RAM, 750 instance-hours/month pooled, sleeps after 15 min idle | **One service, one process** — the gateway (stdlib + `cryptography`, ~32 MB RSS) is the whole service. No worker, no cron job, no background thread. LiteLLM was removed 2026-11-28 precisely because it idled over this limit. |
 | Render free static site | 100 GB bandwidth/month | Admin SPA is vanilla JS, no build, no framework — a few KB. |
 | Supabase free | 500 MB DB, 50k Auth MAU, pauses after 1 week idle | Usage rows are small; the ledger aggregates daily so the hot read is one row per key. A daily health-check (the gateway's own `/health` hit by any uptime monitor) keeps the project awake. RLS on, **0 policies** on key tables — all key access is via the service-role key, server-side only. |
 | OpenRouter free | 50 req/day + 20 req/min per account; resets 00:00 UTC | Fill-first drain + self-counted daily ledger; a locked key is never retried before its lock expires. The router never sends a request it knows will 429. |
@@ -266,27 +282,31 @@ caught and the original body is dispatched untouched (fail-open).
 - **No in-process rotation/quota/lock state** — Supabase or nothing.
 - **No prompt/response logging** — keys and prompts are the
   liability; the gateway logs statuses and counts only.
-- **No LiteLLM Router callbacks** — the router is a wrapper in
-  front of LiteLLM, not a patch inside it, so a LiteLLM upgrade
-  cannot silently break routing (the boundary is HTTP + the
-  `litellm_client` module).
+- **No LiteLLM at all** — removed 2026-11-28 (OOM on the 512 MB
+  free tier); the router calls providers directly. Its `/ui`,
+  virtual keys, budgets and 100+ provider normalisation are gone
+  with it; none is needed for a single private user.
 
 ## 8. Verification (how this was checked)
 
-- `python3 -m unittest discover -s server/tests -t .` — 64 tests,
-  fakes only (no network, no Supabase, no LiteLLM). They pin:
+- `python3 -m unittest discover -s server/tests -t .` — 66 tests,
+  fakes only (no network, no Supabase, no live provider). They pin:
   fill-first drain, 429 → lock → fallback to key 2, empty-200
   (JSON + streaming) failover, request-scoped 400 with no lock,
   all-locked → 503 + Retry-After, daily-quota skip, usage
   recording + estimation, streaming relay + usage, auth guards,
-  add-key validation/encryption/registration, combo validation,
+  add-key validation/encryption, combo validation,
   settings toggle, clear-locks, crypto round-trip + tamper,
-  backoff ladder, reset clocks, seed idempotency.
-- End-to-end HTTP smoke test (ephemeral, `/tmp/smoke_gateway.py`):
-  real gateway server against a fake LiteLLM over HTTP — health,
-  central-key probe valid/invalid, `/v1/models`, streamed chat
-  relay (chunked, no Content-Length), JSON chat, usage recording.
+  backoff ladder, reset clocks, seed idempotency, and the core
+  key-switching rule (key 1 timeout/429/empty → key 2 answers,
+  across providers too).
+- End-to-end HTTP test (ephemeral, `/tmp/e2e_local.py`): real
+  gateway server against a mock upstream over HTTPS — health,
+  central-key valid/invalid, `/v1/models`, non-stream chat with
+  key-1 429 → key-2 answer, streamed chat with key-1 empty
+  stream → key-2 answer, usage recording. 6/6 pass.
 - `python3 -m py_compile` on all `server/` files; `node --check`
-  on `admin/app.js`; YAML parse of `litellm_config.yaml` and
-  `render.yaml`; migrations 001 + 002 applied in order on local
-  PostgreSQL 16; secret grep over the repo (placeholders only).
+  on `admin/app.js`; YAML parse of `litellm_config.yaml` (inert,
+  kept as rollback) and `render.yaml`; migrations 001 + 002
+  applied in order on local PostgreSQL 16; secret grep over the
+  repo (placeholders only).

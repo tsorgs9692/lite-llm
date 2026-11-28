@@ -1,27 +1,25 @@
 """Gateway HTTP server — the single front door on $PORT.
 
 One Render free web service exposes exactly one public port, so
-the gateway is the entrypoint and LiteLLM runs behind it on
-localhost:4000 (started by server/supervisor.py). Routing:
+this gateway IS the API: it serves the OpenAI-compatible endpoints
+directly (no LiteLLM behind it — removed 2026-11-28; the LiteLLM
+proxy alone idled over the 512 MB free tier). Routing:
 
   GET  /health                  gateway health (always 200; the
-                                JSON reports LiteLLM + Supabase)
+                                JSON reports Supabase reachability)
   /api/admin/*                  thin admin backend (in-process)
   POST /v1/chat/completions     router wrapper (two nested loops)
-  GET  /v1/models               merged list: LiteLLM deployments
-                                + combo names
-  everything else               reverse proxy to LiteLLM with the
-                                client's own auth (LiteLLM enforces
-                                it — e.g. /ui needs the master key).
-                                NOTE: proxied endpoints bypass the
-                                router's fallback rules; only
-                                /v1/chat/completions gets them.
+  GET  /v1/models               store-derived list: deployment
+                                names of active keys + combo names
+  everything else               404 JSON (LiteLLM's /ui and its
+                                management APIs no longer exist)
 
-Central-key auth: /v1/* calls are validated by probing LiteLLM
-(GET /v1/models with the client's token). Results are cached
-in-memory for GATEWAY_KEY_PROBE_TTL seconds — a cache, not
-durable state; a restart just re-probes. The router then calls
-LiteLLM with the MASTER key per attempt (see litellm_client.py).
+Central-key auth: /v1/* calls take ONE central key — the value of
+the LITELLM_MASTER_KEY env var (kept its name so the Render env
+contract does not change). It is compared locally with
+hmac.compare_digest; there is no probe and no cache, because the
+comparison costs nothing. The master key has no other power in
+this build: it is simply the one key clients present.
 
 Streaming: chat completions stream with chunked transfer
 encoding; the router peeks for content before relaying, so an
@@ -32,8 +30,7 @@ Only method/path/status/duration are logged.
 """
 from __future__ import annotations
 
-import hashlib
-import http.client
+import hmac
 import json
 import logging
 import time
@@ -42,65 +39,38 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from .admin_api import AdminAPI
 from .config import Config
-from .litellm_client import LiteLLMClient
 from .router import Router
 from .store import Store
+from .upstream import UpstreamClient
 
 log = logging.getLogger("lite-llm.gateway")
 
-_HOP_BY_HOP = {
-    "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
-    "te", "trailer", "transfer-encoding", "upgrade",
-}
-
-
-class _KeyProbeCache:
-    """Short-TTL cache of central-key probe results (memory only)."""
-
-    def __init__(self, ttl_seconds: int = 60, max_entries: int = 1000) -> None:
-        self.ttl = ttl_seconds
-        self.max_entries = max_entries
-        self._cache: dict[str, tuple[bool, float]] = {}
-
-    def get(self, token: str) -> bool | None:
-        digest = hashlib.sha256(token.encode("utf-8")).hexdigest()
-        entry = self._cache.get(digest)
-        if entry is None:
-            return None
-        valid, expires = entry
-        if time.monotonic() > expires:
-            del self._cache[digest]
-            return None
-        return valid
-
-    def put(self, token: str, valid: bool) -> None:
-        if len(self._cache) >= self.max_entries:
-            oldest = min(self._cache, key=lambda k: self._cache[k][1])
-            del self._cache[oldest]
-        digest = hashlib.sha256(token.encode("utf-8")).hexdigest()
-        self._cache[digest] = (valid, time.monotonic() + self.ttl)
-
 
 class Gateway:
-    """Wires the store, router, admin API and LiteLLM client together."""
+    """Wires the store, router, admin API and upstream client together."""
 
     def __init__(self, config: Config, store: Store) -> None:
         self.config = config
         self.store = store
-        self.litellm = LiteLLMClient(
-            config.litellm_url, config.litellm_master_key or "", timeout=config.request_timeout
-        )
+        self.upstream = UpstreamClient(timeout=config.request_timeout)
         from .supabase_client import SupabaseClient
 
         self.supabase = SupabaseClient(
             config.supabase_url or "",
             config.supabase_anon_key or "",
             config.supabase_service_role_key or "",
-            timeout=30,
+            # 10 s, not 30: /health pings through this client, and a
+            # health check that hangs for 30 s when Supabase is
+            # unreachable looks dead to the host. Supabase REST/GoTrue
+            # normally answers in <1 s; 10 s is still generous.
+            timeout=10,
         )
-        self.router = Router(store, self.litellm, config.encryption_key)
-        self.admin = AdminAPI(store, self.supabase, self.litellm, config.encryption_key)
-        self.probe_cache = _KeyProbeCache(ttl_seconds=config.key_probe_ttl)
+        self.router = Router(store, self.upstream, config.encryption_key)
+        self.admin = AdminAPI(store, self.supabase, config.encryption_key)
+        # The central client key: the LITELLM_MASTER_KEY env value.
+        # (The name is kept so the Render env contract does not
+        # change; in this build it is ONLY a client key.)
+        self.master_key = config.litellm_master_key or ""
 
     # -- central-key auth -------------------------------------------------
     def _bearer_token(self, headers) -> str:
@@ -108,14 +78,9 @@ class Gateway:
         return auth[7:] if auth.lower().startswith("bearer ") else ""
 
     def _client_key_valid(self, token: str) -> bool:
-        if not token:
+        if not token or not self.master_key:
             return False
-        cached = self.probe_cache.get(token)
-        if cached is not None:
-            return cached
-        valid = self.litellm.probe_key(token)
-        self.probe_cache.put(token, valid)
-        return valid
+        return hmac.compare_digest(token, self.master_key)
 
     def _unauthorized(self) -> tuple[int, dict, bytes]:
         body = json.dumps(
@@ -125,12 +90,17 @@ class Gateway:
 
     # -- /v1/models ----------------------------------------------------------
     def models_list(self) -> list[dict]:
-        models = [
-            {"id": m.get("id"), "object": "model", "owned_by": "lite-llm"}
-            for m in self.litellm.list_models()
-            if m.get("id")
-        ]
-        seen = {m["id"] for m in models}
+        """Models clients may request: every active key's deployment
+        name, plus every combo name (e.g. "chat")."""
+        models: list[dict] = []
+        seen: set[str] = set()
+        for key in self.store.list_keys(active_only=True):
+            deployment = key.get("litellm_deployment")
+            if deployment and deployment not in seen:
+                models.append(
+                    {"id": deployment, "object": "model", "owned_by": "lite-llm"}
+                )
+                seen.add(deployment)
         for combo in self.store.list_combos():
             name = combo.get("name")
             if name and name not in seen:
@@ -224,7 +194,7 @@ def make_handler(gateway: Gateway):
                 elif path == "/v1/models" and method == "GET":
                     self._models()
                 else:
-                    self._proxy(method)
+                    self._send_json(404, {"error": {"message": "not found", "code": 404}})
             except (BrokenPipeError, ConnectionResetError):
                 log.info("client disconnected during %s %s", method, path)
             except Exception:  # noqa: BLE001 — never crash the server on a request
@@ -240,10 +210,6 @@ def make_handler(gateway: Gateway):
 
         def _health(self) -> None:
             try:
-                litellm_ok = gateway.litellm.health()
-            except Exception:  # noqa: BLE001 — health must never 500
-                litellm_ok = False
-            try:
                 supabase_ok = gateway.supabase.ping()
             except Exception:  # noqa: BLE001 — health must never 500
                 supabase_ok = False
@@ -251,7 +217,6 @@ def make_handler(gateway: Gateway):
                 200,
                 {
                     "status": "ok",
-                    "litellm": litellm_ok,
                     "supabase": supabase_ok,
                 },
             )
@@ -309,53 +274,22 @@ def make_handler(gateway: Gateway):
                 return
             self._send_json(200, {"object": "list", "data": gateway.models_list()})
 
-        def _proxy(self, method: str) -> None:
-            """Transparent reverse proxy to LiteLLM (client auth intact)."""
-            parsed = urllib.parse.urlparse(gateway.litellm.base_url)
-            conn_cls = (
-                http.client.HTTPSConnection
-                if parsed.scheme == "https"
-                else http.client.HTTPConnection
-            )
-            conn = conn_cls(
-                parsed.hostname or "127.0.0.1",
-                parsed.port or (443 if parsed.scheme == "https" else 80),
-                timeout=config.request_timeout,
-            )
-            headers = {
-                key: value
-                for key, value in self.headers.items()
-                if key.lower() not in _HOP_BY_HOP
-            }
-            body = self._read_body() if method in ("POST", "PUT", "PATCH", "DELETE") else None
-            try:
-                conn.request(method, self.path, body=body, headers=headers)
-                resp = conn.getresponse()
-                self.send_response(resp.status)
-                for key, value in resp.getheaders():
-                    if key.lower() in _HOP_BY_HOP or key.lower() == "content-length":
-                        continue
-                    self.send_header(key, value)
-                self.send_header("Transfer-Encoding", "chunked")
-                self.end_headers()
-                while True:
-                    chunk = resp.read(8192)
-                    if not chunk:
-                        break
-                    self.wfile.write(f"{len(chunk):X}\r\n".encode("ascii"))
-                    self.wfile.write(chunk)
-                    self.wfile.write(b"\r\n")
-                    self.wfile.flush()
-                self.wfile.write(b"0\r\n\r\n")
-                self.wfile.flush()
-            finally:
-                conn.close()
-
     return Handler
+
+
+def make_server(gateway: Gateway) -> ThreadingHTTPServer:
+    """Build (but do not start) the gateway HTTP server.
+
+    The supervisor binds $PORT as early as possible — before the
+    env-key seeding finishes — so the host's port/health check
+    sees an open port immediately. /health answers 200 throughout,
+    so a live gateway is never mistaken for a dead one.
+    """
+    server = ThreadingHTTPServer(("0.0.0.0", gateway.config.port), make_handler(gateway))
+    log.info("gateway listening on 0.0.0.0:%d", gateway.config.port)
+    return server
 
 
 def serve(gateway: Gateway) -> None:
     """Run the gateway server (blocking)."""
-    server = ThreadingHTTPServer(("0.0.0.0", gateway.config.port), make_handler(gateway))
-    log.info("gateway listening on 0.0.0.0:%d", gateway.config.port)
-    server.serve_forever()
+    make_server(gateway).serve_forever()
