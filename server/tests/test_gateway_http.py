@@ -114,6 +114,55 @@ class TestGatewayHttp(unittest.TestCase):
         self.assertNotIn("master", json.dumps(body).lower())
         self.assertNotIn("encryption", json.dumps(body).lower())
 
+    def test_v1_models_needs_central_key(self):
+        status, _ = _request(self.port, "GET", "/v1/models", timeout=5)
+        self.assertEqual(status, 401)
+
+    def test_v1_models_lists_fallback_chain_first(self):
+        # An authenticated central-key call returns the models a
+        # client can actually request, in fallback order: the
+        # "chat" combo, then OpenRouter free Nemotron, NVIDIA free
+        # Llama, Gemini free Flash. Deployment ids (or-1, nvidia,
+        # gemini) are NOT listed — the router cannot resolve them.
+        store = self.gateway.store
+        store.upsert_combo({
+            "name": "chat",
+            "steps": [
+                "openrouter/nvidia/nemotron-3-ultra-550b-a55b:free",
+                "nvidia_nim/meta/llama-3.2-90b-vision-instruct",
+                "gemini/gemini-2.5-flash",
+            ],
+            "strategy": "fallback",
+        })
+        from .fakes import add_key_row
+        add_key_row(store, provider="openrouter", deployment="or-1",
+                    model="nvidia/nemotron-3-ultra-550b-a55b:free", priority=1)
+        add_key_row(store, provider="nvidia_nim", deployment="nvidia",
+                    model="meta/llama-3.2-90b-vision-instruct", priority=1)
+        add_key_row(store, provider="gemini", deployment="gemini",
+                    model="gemini-2.5-flash", priority=1)
+        try:
+            status, raw = _request(
+                self.port, "GET", "/v1/models", timeout=5,
+                headers={"Authorization": f"Bearer {MASTER}"},
+            )
+            self.assertEqual(status, 200)
+            body = json.loads(raw.decode("utf-8"))
+            self.assertEqual(body["object"], "list")
+            ids = [m["id"] for m in body["data"]]
+            self.assertEqual(ids[:4], [
+                "chat",
+                "openrouter/nvidia/nemotron-3-ultra-550b-a55b:free",
+                "nvidia_nim/meta/llama-3.2-90b-vision-instruct",
+                "gemini/gemini-2.5-flash",
+            ])
+            self.assertNotIn("or-1", ids)
+        finally:
+            # Leave the shared store clean for other tests.
+            for row in list(store.list_keys(active_only=False)):
+                store.delete_key(str(row["id"]))
+            store.combos.clear()
+
 
 if __name__ == "__main__":
     unittest.main()

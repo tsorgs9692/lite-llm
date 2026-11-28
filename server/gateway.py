@@ -151,23 +151,14 @@ class Gateway:
 
     # -- /v1/models ----------------------------------------------------------
     def models_list(self) -> list[dict]:
-        """Models clients may request: every active key's deployment
-        name, plus every combo name (e.g. "chat")."""
-        models: list[dict] = []
-        seen: set[str] = set()
-        for key in self.store.list_keys(active_only=True):
-            deployment = key.get("litellm_deployment")
-            if deployment and deployment not in seen:
-                models.append(
-                    {"id": deployment, "object": "model", "owned_by": "lite-llm"}
-                )
-                seen.add(deployment)
-        for combo in self.store.list_combos():
-            name = combo.get("name")
-            if name and name not in seen:
-                models.append({"id": name, "object": "model", "owned_by": "lite-llm"})
-                seen.add(name)
-        return models
+        """Models a central-key client may request — see
+        server/models.py. The old list returned deployment ids
+        (or-1, nvidia, gemini) that the router could never resolve
+        (404); it now returns only requestable ids, the fallback
+        chain first."""
+        from .models import build_models_list
+
+        return build_models_list(self.store)
 
 
 def make_handler(gateway: Gateway):

@@ -57,7 +57,8 @@ the admin panel itself is for the owner only (Supabase Auth login).
 1. Create a project at https://supabase.com (free, no card).
 2. In the SQL editor, run `supabase/migrations/001_gateway.sql`,
    then `supabase/migrations/002_gateway.sql`, then
-   `supabase/migrations/003_gateway.sql` **in order**. 001 creates
+   `supabase/migrations/003_gateway.sql`, then
+   `supabase/migrations/004_gateway.sql` **in order**. 001 creates
    `provider_keys`, `model_locks`, `usage_history`, `usage_ledger`,
    `combos` and `admin_settings`; 002 adds the `providers` and `admins`
    tables plus key metadata columns — with RLS on and **no policies
@@ -66,7 +67,13 @@ the admin panel itself is for the owner only (Supabase Auth login).
    central API keys; RLS on, no policies, service-role only). The
    gateway works without 003 (the master key keeps working), but the
    panel's "Create Central API Key" button returns a clear error
-   telling you to run it until you do.
+   telling you to run it until you do. 004 adds the per-key
+   free-model discovery columns (`discovered_models`,
+   `models_verified_at`, `models_status`, `models_error`) and
+   `last_tested_at` (the test-status dot). The gateway tolerates
+   004 not having run yet — adds and tests still work, and the
+   panel says the columns are missing — but discovered models and
+   test timestamps are not persisted until you run it.
 3. Create the ONE admin user: Authentication → Users → Add user
    (custom email + password). Then, in the SQL editor, register them:
    `insert into public.admins (user_id, email) values ('<the user's
@@ -135,6 +142,16 @@ the admin panel itself is for the owner only (Supabase Auth login).
    Settings → API Keys). Without it the mirror stays off and the
    panel says so. Note: changing env vars redeploys the gateway
    (~30–60 s cold start on the free tier).
+   **Free-model discovery (2026-11-28):** when a key is added, the
+   gateway also checks the provider's models endpoint with that
+   key and attaches the free models it can use (OpenRouter: only
+   `:free` models; NVIDIA: all listed; Gemini: `generateContent`
+   models). Click **Models** on a key row to see them, or
+   **Verify** to re-check. A failed check never blocks the add —
+   the key still works from its default model. **Test dot:** the
+   dot before a key's label is its last test result — green =
+   passed, red = failed (hover for the reason), grey = never
+   tested. It is stored on the key row, so it survives reloads.
 4. Central keys — the key(s) clients use. The value of the
    `LITELLM_MASTER_KEY` env var (Render dashboard → Environment)
    always works, as the break-glass key. You can also create
@@ -159,6 +176,15 @@ curl https://lite-llm-gateway.onrender.com/v1/chat/completions \
 Works with AntiGravity's custom-provider setting too (base URL +
 central key). Note: the gateway sleeps after 15 min idle on Render
 free — the first request after that takes ~30–60 s.
+
+`GET /v1/models` (with a central key) lists what a client can
+actually request: the `chat` combo first, then its fallback steps
+in order (OpenRouter free Nemotron → NVIDIA free Llama → Gemini
+free Flash), then each key's own model plus its verified discovered
+free models. The panel's **Central Key** section shows the same
+list, so you can see exactly what AntiGravity's model picker will
+offer. Send any listed id as `model` in a chat request; `chat`
+runs the whole fallback chain.
 
 ## How the gateway is wired (one service, one process)
 
@@ -264,7 +290,7 @@ parallel wave). The 10 s poll skips hidden tabs. The first request
 after 15 min idle still takes ~30–60 s — the gateway sleeps on
 Render free, and no frontend trick can fix that.
 
-**Status: built and unit-tested (95 tests, see `server/tests/`).**
+**Status: built and unit-tested (154 tests, see `server/tests/`).**
 The `/api/admin/*` endpoints are served by the gateway's thin admin
 layer (`server/admin_api.py`, JWT + admins-table check on every
 call; plaintext keys are never returned — `key_last4` only). The
@@ -360,6 +386,8 @@ supabase/migrations/       001_gateway.sql — provider_keys, model_locks,
                            002_gateway.sql — providers, admins, key metadata
                            003_gateway.sql — central_keys (dashboard-generated
                            central API keys; SHA-256 hash + last4 only)
+                           004_gateway.sql — per-key free-model discovery
+                           columns + last_tested_at (test-status dot)
 docs/api-keys-design.md    how major providers design API keys (OpenAI,
                            Anthropic, Stripe, GitHub, Supabase, Cloudflare,
                            OpenRouter) and the decisions taken for this
@@ -370,7 +398,10 @@ server/                    gateway server (stdlib + cryptography only):
                            engine), upstream.py (direct provider calls),
                            admin_api.py, providers.py, error_rules.py,
                            quota.py, locks.py, store.py, supabase_client.py,
-                           crypto.py, config.py, seed.py,
+                           crypto.py, config.py, seed.py, render_sync.py
+                           (dashboard → Render env-var mirror),
+                           discovery.py (per-key free-model discovery),
+                           models.py (GET /v1/models list builder),
                            hooks.py (phase-2 extension point), tests/
 admin/                     private admin SPA (config.js, index.html, app.js)
 docs/fallback-design.md    9Router-derived routing rules the router implements

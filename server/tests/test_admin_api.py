@@ -12,6 +12,7 @@ from .. import admin_api
 from ..admin_api import AdminAPI
 from ..crypto import encrypt_key
 from ..render_sync import RenderSync
+from ..store import StoreError
 from .fakes import FakeSupabase, add_key_row, seeded_store
 from .test_render_sync import BASE_ENV, FakeRenderTransport, SERVICE_ID
 
@@ -19,9 +20,18 @@ KEY = bytes.fromhex("11" * 32)
 AUTH = {"Authorization": "Bearer admin-jwt"}
 
 
+def _no_discover(provider, key, base_url=None):
+    """Discovery stub for tests that don't exercise discovery:
+    returns 'failed' without touching the network (the real
+    implementation would GET the provider's models endpoint)."""
+    return {"status": "failed", "models": [], "verified_at": None,
+            "error": "discovery not run in this test"}
+
+
 def _api(store=None, render_sync=None):
     store = store or seeded_store()
-    return AdminAPI(store, FakeSupabase(), KEY, render_sync=render_sync), store
+    return AdminAPI(store, FakeSupabase(), KEY, render_sync=render_sync,
+                    discover=_no_discover), store
 
 
 def _sync_api(transport, store=None):
@@ -419,6 +429,190 @@ class TestRenderSyncWiring(unittest.TestCase):
         api, _ = _sync_api(transport)
         _, body = _call(api, "GET", "/api/admin/overview", headers=AUTH)
         self.assertEqual(body["render_sync"]["enabled"], True)
+
+
+class TestDiscoveryAndTestDot(unittest.TestCase):
+    """Per-key free-model discovery + the test-status dot.
+
+    Discovery is injected (no network): AdminAPI takes a
+    ``discover`` callable, like render_sync. The plaintext key
+    must never appear in any response.
+    """
+
+    def _api_with_discover(self, discover, store=None):
+        store = store or seeded_store()
+        api = AdminAPI(store, FakeSupabase(), KEY, discover=discover)
+        return api, store
+
+    @staticmethod
+    def _ok_discover(provider, key, base_url=None):
+        return {
+            "status": "verified",
+            "models": ["meta/llama-3.1-8b-instruct:free"],
+            "verified_at": "2026-11-28T00:00:00+00:00",
+            "error": None,
+        }
+
+    def _ok_result(self):
+        return type("R", (), {"ok": True, "message": "key is valid", "daily_limit": 50})()
+
+    def _add_key(self, api, key="sk-or-very-secret-key-1234"):
+        with mock.patch.object(admin_api, "validate_key", return_value=self._ok_result()):
+            return _call(api, "POST", "/api/admin/keys", headers=AUTH, body={
+                "provider": "openrouter", "label": "Friend 1", "key": key,
+            })
+
+    def test_add_key_attaches_discovered_models(self):
+        api, store = self._api_with_discover(self._ok_discover)
+        status, body = self._add_key(api)
+        self.assertEqual(status, 201)
+        self.assertEqual(body["discovery"]["status"], "verified")
+        self.assertEqual(body["discovery"]["models"],
+                         ["meta/llama-3.1-8b-instruct:free"])
+        row = store.get_key(body["id"])
+        self.assertEqual(row["discovered_models"],
+                         ["meta/llama-3.1-8b-instruct:free"])
+        self.assertEqual(row["models_status"], "verified")
+        self.assertNotIn("sk-or-very-secret-key-1234", json.dumps(body))
+
+    def test_add_key_still_succeeds_when_discovery_crashes(self):
+        def boom(provider, key, base_url=None):
+            raise RuntimeError("provider exploded")
+        api, store = self._api_with_discover(boom)
+        status, body = self._add_key(api)
+        self.assertEqual(status, 201)
+        self.assertEqual(body["discovery"]["status"], "failed")
+        self.assertIsNotNone(store.get_key(body["id"]))
+
+    def test_add_key_still_succeeds_when_migration_004_not_run(self):
+        # Simulate Supabase before 004: update_key raises StoreError
+        # for any patch carrying the new columns.
+        api, store = self._api_with_discover(self._ok_discover)
+        real_update = store.update_key
+        new_cols = {"discovered_models", "models_verified_at",
+                    "models_status", "models_error", "last_tested_at"}
+        def pre_004_update(key_id, patch):
+            if new_cols & set(patch):
+                raise StoreError("column does not exist")
+            return real_update(key_id, patch)
+        with mock.patch.object(store, "update_key", side_effect=pre_004_update):
+            status, body = self._add_key(api)
+        self.assertEqual(status, 201)
+        self.assertEqual(body["discovery"]["status"], "verified")
+        self.assertFalse(body["discovery"]["saved"])
+        self.assertIn("004_gateway.sql", body["discovery"]["save_error"])
+
+    def _stored_key(self, store):
+        return store.insert_key({
+            "provider": "openrouter", "label": "T",
+            "encrypted_key": encrypt_key("sk-or-real-key", KEY),
+            "key_last4": "real", "priority": 1, "is_active": True,
+            "status": "active", "daily_limit": 50,
+            "model": "nvidia/nemotron-3-ultra-550b-a55b:free",
+            "litellm_deployment": "or-x", "meta": {},
+        })
+
+    def test_verify_refreshes_models(self):
+        api, store = self._api_with_discover(self._ok_discover)
+        row = self._stored_key(store)
+        with mock.patch.object(admin_api, "validate_key", return_value=self._ok_result()):
+            status, body = _call(api, "POST", f"/api/admin/keys/{row['id']}/verify",
+                                 headers=AUTH, body={})
+        self.assertEqual(status, 200)
+        self.assertEqual(body["models_status"], "verified")
+        self.assertEqual(body["discovered_models"],
+                         ["meta/llama-3.1-8b-instruct:free"])
+        self.assertEqual(body["test_status"], "active")
+
+    def test_verify_with_invalid_key_marks_models_failed(self):
+        api, store = self._api_with_discover(self._ok_discover)
+        row = self._stored_key(store)
+        bad = type("R", (), {"ok": False, "message": "provider rejected the key (HTTP 401)", "daily_limit": None})()
+        with mock.patch.object(admin_api, "validate_key", return_value=bad):
+            status, body = _call(api, "POST", f"/api/admin/keys/{row['id']}/verify",
+                                 headers=AUTH, body={})
+        self.assertEqual(status, 200)
+        self.assertEqual(body["test_status"], "unavailable")
+        self.assertEqual(body["models_status"], "failed")
+        self.assertEqual(store.get_key(row["id"])["models_status"], "failed")
+
+    def test_test_key_success_sets_green_dot_fields(self):
+        api, store = self._api_with_discover(self._ok_discover)
+        row = self._stored_key(store)
+        with mock.patch.object(admin_api, "validate_key", return_value=self._ok_result()):
+            status, body = _call(api, "POST", f"/api/admin/keys/{row['id']}/test",
+                                 headers=AUTH, body={})
+        self.assertEqual(status, 200)
+        self.assertEqual(body["test_status"], "active")
+        self.assertIsNotNone(body["last_tested_at"])
+        # Persists across a reload: a fresh GET shows the same dot.
+        status, keys = _call(api, "GET", "/api/admin/keys", headers=AUTH)
+        view = [k for k in keys["keys"] if k["id"] == row["id"]][0]
+        self.assertEqual(view["test_status"], "active")
+        self.assertEqual(view["last_tested_at"], body["last_tested_at"])
+
+    def test_test_key_failure_sets_red_dot_fields(self):
+        api, store = self._api_with_discover(self._ok_discover)
+        row = self._stored_key(store)
+        bad = type("R", (), {"ok": False, "message": "provider rejected the key (HTTP 401)", "daily_limit": None})()
+        with mock.patch.object(admin_api, "validate_key", return_value=bad):
+            status, body = _call(api, "POST", f"/api/admin/keys/{row['id']}/test",
+                                 headers=AUTH, body={})
+        self.assertEqual(status, 200)
+        self.assertEqual(body["test_status"], "unavailable")
+        self.assertIn("401", body["message"])
+        view = store.get_key(row["id"])
+        self.assertEqual(view["test_status"], "unavailable")
+        self.assertIn("401", view["last_error"])
+        self.assertIsNotNone(view["last_tested_at"])
+
+    def test_never_tested_key_shows_unknown(self):
+        api, store = self._api_with_discover(self._ok_discover)
+        row = self._stored_key(store)
+        status, keys = _call(api, "GET", "/api/admin/keys", headers=AUTH)
+        view = [k for k in keys["keys"] if k["id"] == row["id"]][0]
+        self.assertEqual(view["test_status"], "unknown")
+        self.assertIsNone(view["last_tested_at"])
+
+    def test_test_key_survives_missing_migration_004(self):
+        # Pre-004 store: last_tested_at / models columns raise.
+        # The dot (test_status + last_error, pre-004 columns) must
+        # still persist; only the timestamp is lost.
+        api, store = self._api_with_discover(self._ok_discover)
+        row = self._stored_key(store)
+        real_update = store.update_key
+        new_cols = {"discovered_models", "models_verified_at",
+                    "models_status", "models_error", "last_tested_at"}
+        def pre_004_update(key_id, patch):
+            if new_cols & set(patch):
+                raise StoreError("column does not exist")
+            return real_update(key_id, patch)
+        with mock.patch.object(store, "update_key", side_effect=pre_004_update), \
+             mock.patch.object(admin_api, "validate_key", return_value=self._ok_result()):
+            status, body = _call(api, "POST", f"/api/admin/keys/{row['id']}/test",
+                                 headers=AUTH, body={})
+        self.assertEqual(status, 200)
+        self.assertEqual(body["test_status"], "active")
+        self.assertEqual(store.get_key(row["id"])["test_status"], "active")
+
+    def test_central_key_models_endpoint_order(self):
+        api, store = self._api_with_discover(self._ok_discover)
+        add_key_row(store, provider="openrouter", deployment="or-1",
+                    model="nvidia/nemotron-3-ultra-550b-a55b:free", priority=1)
+        add_key_row(store, provider="nvidia_nim", deployment="nvidia",
+                    model="meta/llama-3.2-90b-vision-instruct", priority=1)
+        add_key_row(store, provider="gemini", deployment="gemini",
+                    model="gemini-2.5-flash", priority=1)
+        status, body = _call(api, "GET", "/api/admin/central-key-models", headers=AUTH)
+        self.assertEqual(status, 200)
+        ids = [m["id"] for m in body["models"]]
+        self.assertEqual(ids[:4], [
+            "chat",
+            "openrouter/nvidia/nemotron-3-ultra-550b-a55b:free",
+            "nvidia_nim/meta/llama-3.2-90b-vision-instruct",
+            "gemini/gemini-2.5-flash",
+        ])
+        self.assertEqual(body["default_combo"], "chat")
 
 
 if __name__ == "__main__":

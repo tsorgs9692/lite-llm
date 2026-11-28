@@ -241,6 +241,18 @@ Verified in code (`server/router.py`, `server/admin_api.py`,
   dashboard add, and the panel shows the warning. One-time setup:
   `RENDER_API_KEY` on `lite-llm-gateway`. See ARCHITECTURE.md §2
   ("Dashboard → Render env-var mirror") and README §3.
+- **Per-key free-model discovery + test dot (2026-11-28, owner's
+  call):** keys added from the dashboard are unlimited per provider
+  — the 3 env slots are only the Render mirror, and discovery
+  works for every key. On Add Key (and on Verify / Test) the
+  backend calls the provider's models endpoint with the key and
+  stores the free models on the row (migration 004); the panel
+  shows them under **Models** on the key row, and `GET /v1/models`
+  offers them to central-key clients. Test writes the last result
+  on the row — the dot beside the key is green (passed), red
+  (failed, reason in the tooltip) or grey (never tested) and
+  persists across reloads. See ARCHITECTURE.md §2 ("Per-key
+  free-model discovery + /v1/models + test dot").
 
 ## 6. Sources
 

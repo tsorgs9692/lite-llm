@@ -11,6 +11,13 @@ lists the panel's Providers & Fallback section renders
 dashboard-generated central keys (POST/GET /api/admin/central-keys,
 POST /api/admin/central-keys/{id}/revoke — migration 003;
 the full key is returned exactly once, at creation).
+Free-model discovery (migration 004): POST /api/admin/keys adds
+run the provider's models endpoint with the key and store the
+free models on the row (GET /api/admin/keys/{id}/verify re-runs
+it; POST .../test also refreshes them); GET
+/api/admin/central-key-models returns the same model list GET
+/v1/models offers central-key clients, for the panel's Central
+Key section. A failed discovery never blocks an add.
 There is no separate management UI: the panel IS the admin UI
 (LiteLLM's /ui was removed with LiteLLM itself, 2026-11-28).
 
@@ -43,6 +50,8 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
 
 from . import crypto
+from .discovery import discover_models
+from .models import build_models_list
 from .providers import PROVIDERS, validate_key
 from .quota import utc_today
 from .store import Store, StoreError
@@ -152,6 +161,7 @@ class AdminAPI:
         supabase: SupabaseClient,
         encryption_key: bytes,
         render_sync=None,
+        discover=None,
     ) -> None:
         self.store = store
         self.supabase = supabase
@@ -163,6 +173,11 @@ class AdminAPI:
         # best-effort and NEVER fails a key add/delete; see
         # _sync_add_best_effort / _sync_delete_best_effort.
         self.render_sync = render_sync
+        # Free-model discovery (server/discovery.py): a callable
+        # (provider, key, base_url=None) -> discovery dict, or None
+        # for the real implementation. Injected for tests so no
+        # network call happens in the suite.
+        self._discover = discover or discover_models
 
     # -- Render env-var mirror (best-effort, never raises) -----------
     def _render_sync_status(self) -> dict:
@@ -226,6 +241,116 @@ class AdminAPI:
                     "Render env vars."
                 ),
             }
+
+    # -- free-model discovery (server/discovery.py) ----------------------
+    def _patch_key_tolerant(self, key_id: str, patch: dict, minimal: dict | None = None) -> bool:
+        """Update a key row, tolerating migration 004 not having run
+        yet: if the full patch fails (unknown columns), retry with
+        the minimal patch (pre-004 columns only). Returns True when
+        some patch landed, False when nothing did. Never raises."""
+        try:
+            self.store.update_key(key_id, patch)
+            return True
+        except StoreError:
+            if minimal is not None:
+                try:
+                    self.store.update_key(key_id, minimal)
+                    return True
+                except StoreError:
+                    pass
+            log.info("key patch failed even with pre-004 columns for %s", key_id)
+            return False
+
+    def _discover_and_store(
+        self, key_id: str, provider: str, plaintext: str, base_url: str | None = None
+    ) -> dict:
+        """Run discovery for one key and persist the result on the
+        row (best-effort: a missing 004 migration must not fail the
+        add/verify/test that triggered it). Returns the discovery
+        dict plus "saved" (whether the row was updated) and, when a
+        verified list could not be saved, "save_error" telling the
+        owner to run supabase/migrations/004_gateway.sql. Never
+        raises. Never contains the key value."""
+        try:
+            result = self._discover(provider, plaintext, base_url=base_url)
+        except Exception:  # noqa: BLE001 — discovery must never fail the add
+            log.exception("model discovery failed unexpectedly for %s", provider)
+            result = {
+                "status": "failed",
+                "models": [],
+                "verified_at": None,
+                "error": "discovery failed (unexpected error)",
+            }
+        if result["status"] == "verified":
+            patch = {
+                "discovered_models": result["models"],
+                "models_verified_at": result["verified_at"],
+                "models_status": "verified",
+                "models_error": None,
+            }
+        else:
+            patch = {
+                "discovered_models": [],
+                "models_status": "failed",
+                "models_error": (result["error"] or "discovery failed")[:200],
+            }
+        try:
+            self.store.update_key(key_id, patch)
+            result["saved"] = True
+        except StoreError:
+            result["saved"] = False
+            if result["status"] == "verified":
+                result["save_error"] = (
+                    "discovery ran but could not be saved — run "
+                    "supabase/migrations/004_gateway.sql in the "
+                    "Supabase SQL Editor, then click Verify again"
+                )
+        return result
+
+    def _run_key_check(self, key_id: str) -> dict:
+        """Validate one stored key (a real live check with the key)
+        and refresh its discovered models. Returns {"key",
+        "test_status", "message", "discovery"}. Raises AdminError
+        (404/500) only when the row is missing or undecryptable.
+
+        Discovery runs ONLY for a valid key: OpenRouter's /models
+        endpoint is public and would list models for a dead key
+        too, so storing its answer for an invalid key would lie
+        about what the key can use."""
+        key = self._get_key_or_404(key_id)
+        try:
+            plaintext = crypto.decrypt_key(key["encrypted_key"], self.encryption_key)
+        except crypto.DecryptError as exc:
+            raise AdminError(500, f"stored key cannot be decrypted: {exc}") from exc
+        meta = key.get("meta") or {}
+        base_url = meta.get("base_url") if isinstance(meta, dict) else None
+        result = validate_key(key["provider"], plaintext, base_url=base_url)
+        status = "active" if result.ok else "unavailable"
+        if result.ok:
+            discovery = self._discover_and_store(
+                key_id, key["provider"], plaintext, base_url
+            )
+        else:
+            discovery = {
+                "status": "failed",
+                "models": [],
+                "verified_at": None,
+                "error": result.message,
+            }
+            discovery["saved"] = self._patch_key_tolerant(
+                key_id,
+                {
+                    "discovered_models": [],
+                    "models_status": "failed",
+                    "models_error": result.message[:200],
+                },
+            )
+        return {
+            "key": key,
+            "test_status": status,
+            "message": result.message,
+            "discovery": discovery,
+        }
 
     # -- dispatch ---------------------------------------------------------
     def dispatch(
@@ -318,6 +443,8 @@ class AdminAPI:
             return 201, self.add_key(data)
         if method == "POST" and len(rest) == 3 and rest[0] == "keys" and rest[2] == "test":
             return 200, self.test_key(rest[1])
+        if method == "POST" and len(rest) == 3 and rest[0] == "keys" and rest[2] == "verify":
+            return 200, self.verify_key(rest[1])
         if method == "POST" and len(rest) == 3 and rest[0] == "keys" and rest[2] == "toggle":
             return 200, self.toggle_key(rest[1], data)
         if method == "DELETE" and len(rest) == 2 and rest[0] == "keys":
@@ -344,6 +471,8 @@ class AdminAPI:
             return 200, {"locks": self.store.list_locks()}
         if method == "GET" and rest == ["database"]:
             return 200, self.database()
+        if method == "GET" and rest == ["central-key-models"]:
+            return 200, self.central_key_models()
         if method == "GET" and rest == ["central-keys"]:
             return 200, {"central_keys": self.list_central_keys()}
         if method == "POST" and rest == ["central-keys"]:
@@ -442,6 +571,18 @@ class AdminAPI:
             "last_error": row.get("last_error"),
             "model": row.get("model"),
             "litellm_deployment": row.get("litellm_deployment"),
+            # Test-status dot (persisted on the row, survives reloads):
+            # test_status 'unknown' = never tested (grey dot),
+            # 'active' = last test passed (green), 'unavailable' =
+            # last test failed (red, reason in last_error).
+            "test_status": row.get("test_status", "unknown"),
+            "last_tested_at": row.get("last_tested_at"),
+            # Free-model discovery (migration 004; None/[] when the
+            # migration has not run or the key was never verified).
+            "discovered_models": row.get("discovered_models") or [],
+            "models_status": row.get("models_status", "unverified"),
+            "models_verified_at": row.get("models_verified_at"),
+            "models_error": row.get("models_error"),
         }
 
     def add_key(self, data: dict) -> dict:
@@ -477,8 +618,12 @@ class AdminAPI:
         # request time, so the key joins the rotation immediately.
         # Best-effort Render mirror afterwards (never fails the add):
         # the key is live from Supabase even if the mirror fails.
+        # Then best-effort free-model discovery (also never fails
+        # the add): the key works from its default model even when
+        # discovery fails or migration 004 has not run yet.
         view = self._key_view(row)
         view["render_sync"] = self._sync_add_best_effort(provider, key)
+        view["discovery"] = self._discover_and_store(row["id"], provider, key)
         return view
 
     def add_provider(self, data: dict) -> dict:
@@ -506,29 +651,86 @@ class AdminAPI:
         # Custom providers have no Render env slot (seed.py never
         # seeds them), so the mirror reports "skipped" — Supabase
         # stays their only store. The field is attached anyway so
-        # the panel can say so plainly.
+        # the panel can say so plainly. Discovery runs the same as
+        # for built-in providers (base_url + "/models").
         view = self._key_view(row)
         view["render_sync"] = self._sync_add_best_effort("custom", key)
+        view["discovery"] = self._discover_and_store(
+            row["id"], "custom", key, base_url
+        )
         return view
 
     def test_key(self, key_id: str) -> dict:
-        key = self._get_key_or_404(key_id)
-        try:
-            plaintext = crypto.decrypt_key(key["encrypted_key"], self.encryption_key)
-        except crypto.DecryptError as exc:
-            raise AdminError(500, f"stored key cannot be decrypted: {exc}") from exc
-        meta = key.get("meta") or {}
-        base_url = meta.get("base_url") if isinstance(meta, dict) else None
-        result = validate_key(key["provider"], plaintext, base_url=base_url)
-        status = "active" if result.ok else "unavailable"
-        self.store.update_key(
+        """The panel's Test action: a real lightweight check with the
+        decrypted key (providers.validate_key — one GET, no tokens
+        spent), then a refresh of its discovered models. Writes
+        test_status + last_tested_at on the row, so the panel's
+        green/red dot reflects the LAST test and persists across
+        reloads; a never-tested key has test_status 'unknown' (grey
+        dot) and the failure reason lives in last_error (the dot's
+        tooltip). The write tolerates migration 004 not having run
+        yet (test_status/last_error are pre-004 columns)."""
+        check = self._run_key_check(key_id)
+        now = datetime.now(UTC).isoformat()
+        failed = check["test_status"] != "active"
+        self._patch_key_tolerant(
             key_id,
             {
-                "test_status": status,
-                "last_error": None if result.ok else result.message[:200],
+                "test_status": check["test_status"],
+                "last_error": check["message"][:200] if failed else None,
+                "last_tested_at": now,
+            },
+            minimal={
+                "test_status": check["test_status"],
+                "last_error": check["message"][:200] if failed else None,
             },
         )
-        return {"id": key_id, "test_status": status, "message": result.message}
+        return {
+            "id": key_id,
+            "test_status": check["test_status"],
+            "last_tested_at": now,
+            "message": check["message"],
+            "discovery": check["discovery"],
+        }
+
+    def verify_key(self, key_id: str) -> dict:
+        """The panel's Verify action (also auto-run when a key row is
+        expanded while its models are unverified). The same live
+        check as Test — validate the key, then refresh its
+        discovered models — but the response is the refreshed key
+        view, so the panel can render the model list. Verify also
+        records the test result (it IS a live check with the key),
+        so the status dot reflects it too."""
+        check = self._run_key_check(key_id)
+        now = datetime.now(UTC).isoformat()
+        failed = check["test_status"] != "active"
+        self._patch_key_tolerant(
+            key_id,
+            {
+                "test_status": check["test_status"],
+                "last_error": check["message"][:200] if failed else None,
+                "last_tested_at": now,
+            },
+            minimal={
+                "test_status": check["test_status"],
+                "last_error": check["message"][:200] if failed else None,
+            },
+        )
+        view = self._key_view(self._get_key_or_404(key_id))
+        view["discovery"] = check["discovery"]
+        return view
+
+    def central_key_models(self) -> dict:
+        """The model list a central key exposes (GET /v1/models),
+        for the panel's Central Key section — so the owner sees
+        exactly what a tool like AntiGravity will offer in its
+        model picker when he pastes a central key there. Same
+        builder as the gateway endpoint; no central key is needed
+        (or held) here."""
+        return {
+            "models": build_models_list(self.store),
+            "default_combo": "chat",
+        }
 
     def toggle_key(self, key_id: str, data: dict) -> dict:
         key = self._get_key_or_404(key_id)

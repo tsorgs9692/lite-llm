@@ -107,6 +107,17 @@
   .badge.disabled, .badge.invalid { background: var(--danger-soft); color: var(--danger); }
   .badge.freeTier { background: var(--ok-soft); color: var(--ok); }
   .badge.paid { background: var(--warn-soft); color: var(--warn); }
+  /* Test-status dot (migration 004): green = last test passed,
+     red = last test failed (reason in the tooltip), grey = never
+     tested. Stored on the key row, so it survives reloads. */
+  .dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 6px; vertical-align: middle; }
+  .dot-ok { background: var(--ok); }
+  .dot-bad { background: var(--danger); }
+  .dot-none { background: var(--muted); opacity: .55; }
+  /* Per-key free-model chips + expandable detail row. */
+  .chip { display: inline-block; background: var(--surface-2); border: 1px solid var(--border); border-radius: .5rem; padding: .05rem .45rem; font-size: .78rem; font-family: ui-monospace, monospace; margin: .1rem .15rem .1rem 0; }
+  tr.detail-row td { background: var(--surface-2); }
+  .model-detail { padding: .35rem 0; line-height: 1.7; }
   .badge.custom { background: var(--surface-2); color: var(--muted); }
   .bar { height: .5rem; background: var(--surface-2); border-radius: .25rem; overflow: hidden; min-width: 5rem; }
   .bar > div { height: 100%; background: var(--accent); }
@@ -249,7 +260,10 @@
         (label them so you can tell them apart, e.g. “Gemini 2 — friend”).
         Keys are tried in priority order within a provider; a second key on
         the same account does <b>not</b> add to that account's daily cap
-        (OpenRouter 50/day and Gemini ~20/day are per account, not per key).</p>
+        (OpenRouter 50/day and Gemini ~20/day are per account, not per key).
+        The dot before a key's label is its last test result: green = passed,
+        red = failed (hover for the reason), grey = never tested. Click
+        <b>Models</b> on a row to see the free models verified for that key.</p>
 
         <h2>Central API keys</h2>
         <p class="muted">These are the keys your clients use
@@ -418,6 +432,14 @@
         OpenRouter free → NVIDIA free → Gemini free. The gateway sleeps
         after 15 min idle on Render free — the first request after that
         takes ~30–60 s; that is normal, not a failure.</p>
+        <h3>Models a central key exposes</h3>
+        <p class="muted">This is exactly what a client sees from
+        <code>GET /v1/models</code> when it pastes a central key —
+        for example the model picker in AntiGravity. The first entry
+        is the fallback chain; the rest are the individual free
+        models (each key's own model plus its verified discovered
+        models).</p>
+        <ul id="central-models-list"><li class="muted">Loading…</li></ul>
       </section>
     </div>
   </main>

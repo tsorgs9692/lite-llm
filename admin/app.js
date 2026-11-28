@@ -54,6 +54,15 @@
   // instantly on click while fresh data loads in the background.
   var sectionCache = { providers: null, usage: null, settings: null };
   var centralKeysCache = null;
+  // Test-status dot + per-key models (migration 004): which key
+  // rows are expanded (survives the 10 s loadAll() re-render —
+  // the detail row is re-added from the fresh data), which keys
+  // have a Verify call in flight, and the last keys payload for
+  // the delegated row actions.
+  var expandedKeys = {};
+  var verifyingKeys = {};
+  var keysCache = [];
+  var centralModelsCache = null;
   var refreshing = 0; // outstanding background refreshes
   function setRefreshing(on) {
     refreshing += on ? 1 : -1;
@@ -271,6 +280,61 @@
     return [sync.message || "Render sync failed.", "error"];
   }
 
+  // --- Test-status dot + per-key free models (migration 004) ---
+  // The dot reflects the LAST test, stored on the key row
+  // (test_status + last_tested_at), so it survives reloads:
+  // green = last test passed, red = last test failed (reason in
+  // the tooltip), grey = never tested. The panel never guesses —
+  // it renders exactly what the backend stored.
+  function testDot(k) {
+    var cls = "dot-none", title = "Never tested — click Test";
+    if (k.test_status === "active") {
+      cls = "dot-ok";
+      title = "Last test passed" + (k.last_tested_at ? " (" + k.last_tested_at + ")" : "");
+    } else if (k.test_status === "unavailable") {
+      cls = "dot-bad";
+      title = "Last test failed: " + (k.last_error || "unknown reason");
+    }
+    return '<span class="dot ' + cls + '" title="' + esc(title) + '"></span>';
+  }
+
+  // One line summarising a discovery result for the Add-key banner.
+  function discoveryMsg(disc) {
+    if (!disc) return "";
+    if (disc.status === "verified") {
+      var n = (disc.models || []).length;
+      var s = " Found " + n + " free model" + (n === 1 ? "" : "s") + " for this key.";
+      return disc.saved === false && disc.save_error ? s + " " + disc.save_error : s;
+    }
+    var s2 = " Model check failed: " + (disc.error || "unknown reason") + ".";
+    return disc.save_error ? s2 + " " + disc.save_error : s2;
+  }
+
+  // The expandable detail row under a key: its verified free
+  // models as chips, or the failure reason, plus a Verify button
+  // that re-runs the check live.
+  function modelDetailHtml(k) {
+    var models = k.discovered_models || [];
+    var status = k.models_status || "unverified";
+    var head = '<b>Free models on this key</b> ';
+    var body;
+    if (status === "verified" && models.length) {
+      var shown = models.slice(0, 60);
+      body = shown.map(function (m) {
+        return '<span class="chip">' + esc(m) + "</span>";
+      }).join(" ") + (models.length > 60 ? ' <span class="muted">+' + (models.length - 60) + " more</span>" : "");
+    } else if (status === "verified") {
+      body = '<span class="muted">No free models found for this key.</span>';
+    } else if (status === "failed") {
+      body = '<span class="error">Verification failed: ' + esc(k.models_error || "unknown reason") + "</span>";
+    } else {
+      body = '<span class="muted">Not verified yet — click Verify to check which free models this key can use.</span>';
+    }
+    var when = k.models_verified_at ? ' <span class="muted">Checked ' + esc(k.models_verified_at) + ".</span>" : "";
+    return '<div class="model-detail">' + head + body + when +
+      ' <button class="small" data-verify="' + esc(k.id) + '">Verify</button></div>';
+  }
+
   function renderOverview(overview) {
     var keys = overview.keys || [];
     $("ov-keys").textContent = keys.length;
@@ -279,7 +343,7 @@
     $("ov-fallbacks").textContent = overview.fallback_events_today ?? "–";
     $("ov-keys-body").innerHTML = keys.map(function (k) {
       var used = k.daily_limit ? (k.daily_used + "/" + k.daily_limit) : (k.daily_used + "/?");
-      return "<tr><td class=\"mono\">" + esc(k.litellm_deployment || k.id) + "</td>" +
+      return "<tr><td class=\"mono\">" + testDot(k) + esc(k.litellm_deployment || k.id) + "</td>" +
         "<td>" + esc(k.provider) + "</td>" +
         "<td>…" + esc(k.key_last4 || "") + "</td>" +
         '<td><span class="badge ' + esc(k.status) + '">' + esc(k.status) + "</span></td>" +
@@ -305,6 +369,7 @@
   }
 
   function renderQuota(keys) {
+    keysCache = keys || [];
     $("quota-list").innerHTML = groupByProvider(keys).map(function (g) {
       return "<h3>" + esc(g.provider) + " — " + g.keys.length + " key" +
         (g.keys.length === 1 ? "" : "s") + "</h3>" + g.keys.map(function (k) {
@@ -324,17 +389,24 @@
       g.keys.forEach(function (k) {
         var used = k.daily_limit ? (k.daily_used + "/" + k.daily_limit) : (k.daily_used + "/?");
         var pct = k.daily_limit ? Math.min(100, Math.round(100 * k.daily_used / k.daily_limit)) : 0;
+        var nModels = (k.discovered_models || []).length;
+        var modelsLabel = expandedKeys[k.id] ? "Hide models" :
+          "Models" + (k.models_status === "verified" ? " (" + nModels + ")" : "");
         rows.push("<tr><td class=\"mono\">" + esc(k.litellm_deployment || k.id) + "</td>" +
-          "<td>" + esc(k.provider) + "</td><td>" + esc(k.label) + "</td>" +
+          "<td>" + esc(k.provider) + "</td><td>" + testDot(k) + esc(k.label) + "</td>" +
           "<td>…" + esc(k.key_last4 || "") + "</td>" +
           '<td><span class="badge ' + esc(k.status) + '">' + esc(k.status) + "</span></td>" +
           "<td>" + used + '<div class="bar"><div style="width:' + pct + '%"></div></div></td>' +
           "<td class=\"mono\">" + esc(k.model || "") + "</td>" +
           '<td><button class="small" data-test="' + esc(k.id) + '">Test</button> ' +
+          '<button class="small" data-models="' + esc(k.id) + '">' + modelsLabel + "</button> " +
           '<button class="small" data-toggle="' + esc(k.id) + '" data-active="' + (k.is_active ? "1" : "0") + '">' +
           (k.is_active ? "Disable" : "Enable") + "</button> " +
           '<button class="small" data-rotate="' + esc(k.id) + '">Rotate</button> ' +
           '<button class="small danger" data-delete="' + esc(k.id) + '">Delete</button></td></tr>');
+        if (expandedKeys[k.id]) {
+          rows.push('<tr class="detail-row"><td colspan="8">' + modelDetailHtml(k) + "</td></tr>");
+        }
       });
     });
     $("keys-body").innerHTML = rows.join("") || '<tr><td colspan="8" class="muted">No keys yet.</td></tr>';
@@ -358,7 +430,8 @@
     var btn = e.target.closest("button");
     if (!btn) return;
     var id = btn.getAttribute("data-test") || btn.getAttribute("data-toggle") ||
-             btn.getAttribute("data-rotate") || btn.getAttribute("data-delete");
+             btn.getAttribute("data-rotate") || btn.getAttribute("data-delete") ||
+             btn.getAttribute("data-models") || btn.getAttribute("data-verify");
     if (!id) return;
     btn.disabled = true;
     try {
@@ -366,6 +439,26 @@
         var res = await api("/api/admin/keys/" + encodeURIComponent(id) + "/test",
                             { method: "POST", body: "{}" });
         alert("Key test: " + (res.test_status || res.message || "unknown"));
+        loadAll(); // refresh the dot immediately (it is stored on the row)
+      } else if (btn.hasAttribute("data-verify")) {
+        await api("/api/admin/keys/" + encodeURIComponent(id) + "/verify",
+                  { method: "POST", body: "{}" });
+        loadAll();
+      } else if (btn.hasAttribute("data-models")) {
+        if (expandedKeys[id]) { delete expandedKeys[id]; loadAll(); return; }
+        expandedKeys[id] = true;
+        loadAll();
+        // Clicking a key verifies it: if its models were never
+        // checked, run the check now (exactly once per expansion).
+        var key = null;
+        keysCache.forEach(function (k) { if (k.id === id) key = k; });
+        if (key && (key.models_status || "unverified") === "unverified" && !verifyingKeys[id]) {
+          verifyingKeys[id] = true;
+          api("/api/admin/keys/" + encodeURIComponent(id) + "/verify",
+              { method: "POST", body: "{}" })
+            .then(function () { delete verifyingKeys[id]; loadAll(); })
+            .catch(function (err) { delete verifyingKeys[id]; alert("Verify failed: " + err.message); });
+        }
       } else if (btn.hasAttribute("data-toggle")) {
         var next = btn.getAttribute("data-active") !== "1";
         await api("/api/admin/keys/" + encodeURIComponent(id) + "/toggle",
@@ -444,7 +537,7 @@
       // refresh clears it (see loadAll).
       var sync = renderSyncBanner(added && added.render_sync);
       var msg = "Key added — it is in rotation now." +
-        (sync[0] ? " " + sync[0] : "");
+        (sync[0] ? " " + sync[0] : "") + discoveryMsg(added && added.discovery);
       await loadAll();
       banner(msg, sync[1]);
     } catch (err) { $("form-error").textContent = err.message; }
@@ -454,7 +547,7 @@
   $("add-provider-form").addEventListener("submit", async function (e) {
     e.preventDefault();
     try {
-      await api("/api/admin/providers", {
+      var addedProvider = await api("/api/admin/providers", {
         method: "POST",
         body: JSON.stringify({
           name: $("cp-name").value.trim(),
@@ -463,7 +556,7 @@
           key: $("cp-key").value,
         }),
       });
-      banner("Custom provider added.", "info");
+      banner("Custom provider added." + discoveryMsg(addedProvider && addedProvider.discovery), "info");
       loadAll();
       loadProviders();
     } catch (err) { alert("Add provider failed: " + err.message); }
@@ -783,6 +876,38 @@
       '  -H "Authorization: Bearer <central-key>" \\\n' +
       '  -H "Content-Type: application/json" \\\n' +
       '  -d \'{"model": "chat", "messages": [{"role": "user", "content": "Hello"}]}\'';
+    loadCentralModels();
+  }
+
+  // What a central key exposes: the same GET /v1/models list a
+  // client (e.g. AntiGravity's model picker) sees when it pastes
+  // a central key. The first entry is the fallback chain itself.
+  async function loadCentralModels() {
+    var el = $("central-models-list");
+    if (!el) return;
+    if (centralModelsCache) { renderCentralModels(centralModelsCache); return; }
+    el.innerHTML = '<li class="muted">Loading…</li>';
+    try {
+      var data = await api("/api/admin/central-key-models");
+      centralModelsCache = data;
+      renderCentralModels(data);
+    } catch (err) {
+      el.innerHTML = '<li class="muted">Could not load the model list: ' + esc(err.message) + "</li>";
+    }
+  }
+
+  function renderCentralModels(data) {
+    var el = $("central-models-list");
+    if (!el) return;
+    var models = (data && data.models) || [];
+    if (!models.length) {
+      el.innerHTML = '<li class="muted">No models yet — add an upstream key first.</li>';
+      return;
+    }
+    el.innerHTML = models.map(function (m, i) {
+      var note = i === 0 && m.id === "chat" ? ' <span class="muted">— the fallback chain (recommended)</span>' : "";
+      return "<li><code>" + esc(m.id) + "</code>" + note + "</li>";
+    }).join("");
   }
 
   function copyText(text, btn) {

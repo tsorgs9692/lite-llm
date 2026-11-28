@@ -36,6 +36,18 @@ import urllib.request
 # reset_clock: 'utc-midnight' | 'pacific-midnight' | None.
 # default_model: the model a key of this provider serves when the
 # admin adds a key without naming a model.
+# models_url / models_kind: the provider's models-list endpoint,
+# used by server/discovery.py to find the free models a key can
+# use (auto-discovery on Add Key / Verify / Test). kinds:
+#   "openai_free_suffix" — OpenAI {"data": [{"id"}]} shape, keep
+#     only ids ending in ":free" (OpenRouter's free tier marker).
+#   "openai_all" — same shape, keep every id (NVIDIA / xAI /
+#     custom: everything listed is usable on that key).
+#   "gemini" — {"models": [{"name": "models/x",
+#     "supportedGenerationMethods": [...]}]}; keep generateContent
+#     models, strip the "models/" prefix.
+# models_auth: "bearer" (Authorization header) or "query_key"
+# (Gemini's native endpoint takes ?key=).
 PROVIDERS: dict[str, dict] = {
     "openrouter": {
         "display_name": "OpenRouter",
@@ -48,6 +60,9 @@ PROVIDERS: dict[str, dict] = {
         "daily_limit": 50,
         "reset_clock": "utc-midnight",
         "category": "freeTier",
+        "models_url": "https://openrouter.ai/api/v1/models",
+        "models_kind": "openai_free_suffix",
+        "models_auth": "bearer",
     },
     "nvidia_nim": {
         "display_name": "NVIDIA NIM",
@@ -60,6 +75,9 @@ PROVIDERS: dict[str, dict] = {
         "daily_limit": None,  # 40 req/min, no published daily cap
         "reset_clock": None,
         "category": "freeTier",
+        "models_url": "https://integrate.api.nvidia.com/v1/models",
+        "models_kind": "openai_all",
+        "models_auth": "bearer",
     },
     "gemini": {
         "display_name": "Google Gemini",
@@ -76,6 +94,9 @@ PROVIDERS: dict[str, dict] = {
         "daily_limit": 20,  # verify live in AI Studio; repeatedly cut
         "reset_clock": "pacific-midnight",
         "category": "freeTier",
+        "models_url": "https://generativelanguage.googleapis.com/v1beta/models",
+        "models_kind": "gemini",
+        "models_auth": "query_key",
     },
     "xai": {
         "display_name": "Grok (xAI)",
@@ -88,6 +109,9 @@ PROVIDERS: dict[str, dict] = {
         "daily_limit": None,  # PAID ONLY — no free tier at all
         "reset_clock": None,
         "category": "paid",
+        "models_url": "https://api.x.ai/v1/models",
+        "models_kind": "openai_all",
+        "models_auth": "bearer",
     },
     "custom": {
         "display_name": "Custom provider",
@@ -100,6 +124,9 @@ PROVIDERS: dict[str, dict] = {
         "daily_limit": None,
         "reset_clock": None,
         "category": "custom",
+        "models_url": None,  # {base_url}/models, per key
+        "models_kind": "openai_all",
+        "models_auth": "bearer",
     },
 }
 

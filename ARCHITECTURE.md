@@ -76,6 +76,11 @@ memory does not survive either.
 │  upstream.py — direct provider calls: chat, stream, errors.    │
 │  render_sync.py — dashboard -> Render env-var mirror (stdlib   │
 │  urllib): slot allocation + GET-merge-full-PUT, best-effort.    │
+│  discovery.py — per-key free-model discovery (stdlib urllib):   │
+│  calls the provider's models endpoint WITH the key, filters to  │
+│  the free models that key can use; never raises, never logs or  │
+│  returns the key. models.py — the GET /v1/models list builder   │
+│  (shared by the gateway and the panel's Central Key section).   │
 ├─────────────────────────────────────────────────────────────────┤
 │  supervisor.py — production entrypoint: binds $PORT, seeds env │
 │  keys, serves the gateway until SIGTERM/SIGINT.                 │
@@ -267,6 +272,52 @@ gateway. Fixed on both sides:
   cold start, not a bug, and no frontend or server change can fix
   it. Once warm, clicks are instant.
 
+### Per-key free-model discovery + /v1/models + test dot (2026-11-28)
+
+The owner adds keys (e.g. a 4th OpenRouter key) and wants to see
+what each key can actually do, and what a central key offers a
+client's model picker. Three pieces, one shared check:
+
+- **Discovery** (`server/discovery.py`, registry-driven via
+  `providers.py` `models_url`/`models_kind`/`models_auth`):
+  on Add Key, on Verify, and on Test, the backend calls the
+  provider's models endpoint WITH the decrypted key — OpenRouter
+  `GET /models` keeping only ids ending in `:free`, NVIDIA NIM
+  `GET /v1/models` (all), Gemini `GET /v1beta/models?key=<key>`
+  keeping `generateContent` models — and stores the result on the
+  key row (`discovered_models`, `models_verified_at`,
+  `models_status` verified/failed/unverified, `models_error`,
+  migration 004). A failed discovery NEVER blocks the add: the
+  key still saves and works from its default model, and the panel
+  shows the reason. The key is used server-side only, never
+  logged, never returned (Gemini's key travels in the query
+  string, so the URL itself never enters a message or a log).
+  Discovery only stores models for a key that first validated:
+  OpenRouter's `/models` is public and would list models for a
+  dead key too.
+- **GET /v1/models** (`server/models.py`, shared by the gateway
+  and `GET /api/admin/central-key-models`): the old list returned
+  deployment ids (`or-1`, `nvidia`, `gemini`) that the router
+  could never resolve — asking for one answered 404 "unknown
+  model or combo". The list now contains only requestable ids:
+  the `chat` combo first, then its steps in fallback order
+  (OpenRouter free Nemotron → NVIDIA free Llama → Gemini free
+  Flash), then each active key's own `provider/model` plus its
+  verified discovered models (deduped), then other combos. The
+  panel's Central Key section renders this same list, so the owner
+  sees exactly what AntiGravity's picker will offer.
+- **Test-status dot**: Test (and Verify — it is the same live
+  check) writes `test_status` + `last_tested_at` on the row, so
+  the dot beside each key reflects the LAST test and persists
+  across reloads: green = passed, red = failed (reason in
+  `last_error`, shown as the dot's tooltip), grey = never tested
+  (`test_status` 'unknown'). The write tolerates migration 004
+  not having run yet (`test_status`/`last_error` are pre-004
+  columns); the timestamp and models only persist once 004 runs.
+  Keys added from the dashboard are unlimited per provider — the
+  Render env slots (1–3) are only the startup-seed mirror, and
+  discovery works for every key regardless of slot.
+
 ### Everything else
 
 Any path that is not `/health`, `/api/admin/*`, `/v1/chat/completions`
@@ -389,7 +440,7 @@ caught and the original body is dispatched untouched (fail-open).
 
 ## 8. Verification (how this was checked)
 
-- `python3 -m unittest discover -s server/tests -t .` — 122 tests,
+- `python3 -m unittest discover -s server/tests -t .` — 154 tests,
   fakes only (no network, no Supabase, no live provider). They pin:
   fill-first drain, 429 → lock → fallback to key 2, empty-200
   (JSON + streaming) failover, request-scoped 400 with no lock,
@@ -417,6 +468,21 @@ caught and the original body is dispatched untouched (fail-open).
   token. Plus the seed duplicate guard: an env key whose exact
   value already has a dashboard row is skipped (same-last4-but-
   different-value still seeds — the check is decrypt-compare).
+  Plus per-key free-model discovery + /v1/models + test dot
+  (32 tests): OpenRouter `:free` filtering, NVIDIA/Gemini/custom
+  parsing, HTTP/network/malformed failures never raise, no key
+  value in any result; the models list is the fallback chain
+  first (chat → Nemotron → Llama → Flash), contains only
+  requestable ids (no deployment ids), dedupes verified
+  discovered models and excludes unverified/failed/disabled
+  ones; add attaches discovery and still succeeds when discovery
+  crashes or migration 004 has not run (with the 004 hint);
+  Verify refreshes models and marks an invalid key failed; Test
+  writes test_status + last_tested_at and the dot fields survive
+  a reload; a never-tested key reads 'unknown'; the
+  central-key-models endpoint returns the ordered list; and the
+  live HTTP server answers GET /v1/models with the chain first
+  (401 without a central key).
 - End-to-end HTTP test (ephemeral, `/tmp/e2e_local.py`): real
   gateway server against a mock upstream over HTTPS — health,
   central-key valid/invalid, `/v1/models`, non-stream chat with
