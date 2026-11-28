@@ -97,11 +97,13 @@ Per-provider notes:
 
 - There is **no generic quota/reset countdown**: OpenRouter, NVIDIA
   and Gemini expose no reset API. 9Router learns quota only from 429s.
-- Our panel shows OUR OWN daily counter per key (from `usage_ledger`),
+- Our panel shows OUR OWN daily counter per key (from `usage_history`),
   with OpenRouter reset computed as 00:00 UTC = **05:30 IST**.
 - Usage bookkeeping is one transaction, three writes (9Router §3.5):
-  (1) `usage_history` row per request, (2) `usage_ledger` daily upsert,
-  (3) lifetime counter. Canonical usage: `prompt_tokens` INCLUDES
+  (1) `usage_history` row per request, (2) `usage_ledger` upsert —
+  a last-write snapshot, NOT an aggregate (PostgREST
+  merge-duplicates overwrites `requests` to 1; counts read
+  `usage_history` — 2026-11-28 audit), (3) lifetime counter. Canonical usage: `prompt_tokens` INCLUDES
   cache-read + cache-creation; `cached_tokens` is the cache-read subset.
   When the provider omits usage, estimate chars/4 and flag
   `estimated: true` (plus a +2000-token buffer on prompt/total).
