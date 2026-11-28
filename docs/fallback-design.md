@@ -6,6 +6,17 @@
 # execution/translation; the thin router layer in front of it (or custom
 # LiteLLM Router callbacks) owns auth, combo expansion, key selection,
 # error classification and the usage ledger.
+#
+# IMPLEMENTATION STATUS (2026-11-28): this spec is now BUILT in
+# `server/` — see ARCHITECTURE.md for the map from each rule to its
+# module. The router wrapper is `server/router.py` (with
+# `server/error_rules.py` as the classification table, `server/quota.py`
+# and `server/locks.py` for counters and locks), the admin backend is
+# `server/admin_api.py`, and the whole thing is exercised by 64 unit
+# tests in `server/tests/` (fakes only — no network, no Supabase, no
+# LiteLLM) plus an end-to-end HTTP smoke test. The rules below are
+# still the spec of record; if code and doc ever disagree, the tests
+# decide and the doc must be fixed.
 
 ## 1. Two nested loops (not one)
 

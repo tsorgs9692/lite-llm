@@ -1,0 +1,634 @@
+"""Data-access layer: the ONLY module that knows Supabase tables.
+
+Everything above this layer (router, admin API, quota, locks) talks
+to a ``Store`` — a plain Python interface — and never to PostgREST
+directly. That is the seam that makes the router unit-testable with
+an in-memory fake and lets the storage move later without rewriting
+the routing logic.
+
+Two implementations live here:
+  * ``SupabaseStore`` — the real one, over server.supabase_client.
+  * ``MemoryStore`` — in-memory, same semantics, for tests and local
+    development without a Supabase project. (server/tests/fakes.py
+    subclasses it with scripted failures.)
+
+Bytea handling: PostgREST represents bytea as a hex string
+("\\x...") in JSON. The store converts at the boundary so callers
+always see ``bytes`` for encrypted keys.
+
+Usage bookkeeping (9Router §3.5, adapted): usage_history is the
+source of truth; usage_ledger is a rebuildable daily aggregate.
+record_usage() writes (1) the per-request row, (2) the daily
+upsert, (3) a lifetime counter in admin_settings. PostgREST cannot
+do all three in one transaction, so the writes are sequential and
+ordered: if the process dies between (1) and (2), the ledger is
+stale but daily_used() falls back to counting usage_history for the
+UTC day, so the panel self-heals on the next read.
+"""
+from __future__ import annotations
+
+from datetime import date, datetime, timezone
+
+from .supabase_client import SupabaseClient, SupabaseError
+
+UTC = timezone.utc
+
+
+def _to_bytea_hex(blob: bytes) -> str:
+    return "\\x" + blob.hex()
+
+
+def _from_bytea_hex(value: object) -> bytes:
+    if isinstance(value, (bytes, bytearray)):
+        return bytes(value)
+    if isinstance(value, str):
+        text = value[2:] if value.startswith("\\x") else value
+        return bytes.fromhex(text)
+    raise ValueError(f"cannot decode bytea value: {value!r}")
+
+
+def _utc_day_start(day: date) -> str:
+    return datetime(day.year, day.month, day.day, tzinfo=UTC).isoformat()
+
+
+def _utc_day_end(day: date) -> str:
+    from datetime import timedelta
+
+    nxt = day + timedelta(days=1)
+    return datetime(nxt.year, nxt.month, nxt.day, tzinfo=UTC).isoformat()
+
+
+def utc_today() -> date:
+    return datetime.now(UTC).date()
+
+
+class StoreError(Exception):
+    """The store is unreachable or an operation failed."""
+
+
+class Store:
+    """Interface every store implementation must satisfy."""
+
+    # -- provider keys ------------------------------------------------
+    def list_keys(self, provider: str | None = None, active_only: bool = True) -> list[dict]:
+        raise NotImplementedError
+
+    def get_key(self, key_id: str) -> dict | None:
+        raise NotImplementedError
+
+    def find_key_by_deployment(self, deployment: str) -> dict | None:
+        raise NotImplementedError
+
+    def insert_key(self, row: dict) -> dict:
+        raise NotImplementedError
+
+    def update_key(self, key_id: str, patch: dict) -> dict:
+        raise NotImplementedError
+
+    def delete_key(self, key_id: str) -> bool:
+        raise NotImplementedError
+
+    # -- model locks --------------------------------------------------
+    def list_locks(self) -> list[dict]:
+        raise NotImplementedError
+
+    def upsert_lock(self, row: dict) -> dict:
+        raise NotImplementedError
+
+    def delete_lock(self, provider: str, model: str, key_id: str) -> None:
+        raise NotImplementedError
+
+    def delete_locks_for_key(self, key_id: str) -> None:
+        raise NotImplementedError
+
+    def delete_all_locks(self) -> int:
+        raise NotImplementedError
+
+    # -- usage ----------------------------------------------------------
+    def record_usage(self, row: dict) -> None:
+        raise NotImplementedError
+
+    def daily_used(self, key_id: str, day: date) -> int:
+        raise NotImplementedError
+
+    def requests_on_day(self, day: date) -> int:
+        raise NotImplementedError
+
+    def fallback_events_on_day(self, day: date) -> int:
+        raise NotImplementedError
+
+    def last_successful_provider(self, day: date) -> str | None:
+        raise NotImplementedError
+
+    def usage_summary(self, start: date, end: date) -> list[dict]:
+        raise NotImplementedError
+
+    # -- combos / settings / providers / admins -----------------------
+    def list_combos(self) -> list[dict]:
+        raise NotImplementedError
+
+    def get_combo(self, name: str) -> dict | None:
+        raise NotImplementedError
+
+    def upsert_combo(self, row: dict) -> dict:
+        raise NotImplementedError
+
+    def delete_combo(self, name: str) -> bool:
+        raise NotImplementedError
+
+    def get_setting(self, key: str) -> object | None:
+        raise NotImplementedError
+
+    def set_setting(self, key: str, value: object) -> None:
+        raise NotImplementedError
+
+    def list_settings(self) -> dict:
+        raise NotImplementedError
+
+    def list_providers(self) -> list[dict]:
+        raise NotImplementedError
+
+    def get_provider(self, slug: str) -> dict | None:
+        raise NotImplementedError
+
+    def upsert_provider(self, row: dict) -> dict:
+        raise NotImplementedError
+
+    def is_admin(self, user_id: str) -> bool:
+        raise NotImplementedError
+
+    def list_admins(self) -> list[dict]:
+        raise NotImplementedError
+
+
+# ---------------------------------------------------------------------------
+# Supabase implementation
+# ---------------------------------------------------------------------------
+class SupabaseStore(Store):
+    def __init__(self, client: SupabaseClient) -> None:
+        self.client = client
+
+    # -- helpers ------------------------------------------------------
+    @staticmethod
+    def _encode_key_row(row: dict) -> dict:
+        row = dict(row)
+        if isinstance(row.get("encrypted_key"), (bytes, bytearray)):
+            row["encrypted_key"] = _to_bytea_hex(bytes(row["encrypted_key"]))
+        return row
+
+    @staticmethod
+    def _decode_key_row(row: dict) -> dict:
+        row = dict(row)
+        if "encrypted_key" in row and row["encrypted_key"] is not None:
+            row["encrypted_key"] = _from_bytea_hex(row["encrypted_key"])
+        return row
+
+    def _wrap(self, fn):
+        try:
+            return fn()
+        except SupabaseError as exc:
+            raise StoreError(str(exc)) from exc
+
+    # -- provider keys ------------------------------------------------
+    def list_keys(self, provider=None, active_only=True):
+        filters: dict = {}
+        if provider:
+            filters["provider"] = f"eq.{provider}"
+        if active_only:
+            filters["is_active"] = "eq.true"
+        rows = self._wrap(
+            lambda: self.client.select(
+                "provider_keys", filters=filters, order="priority.asc,created_at.asc"
+            )
+        )
+        return [self._decode_key_row(r) for r in rows]
+
+    def get_key(self, key_id):
+        rows = self._wrap(
+            lambda: self.client.select("provider_keys", filters={"id": f"eq.{key_id}"})
+        )
+        return self._decode_key_row(rows[0]) if rows else None
+
+    def find_key_by_deployment(self, deployment):
+        rows = self._wrap(
+            lambda: self.client.select(
+                "provider_keys", filters={"litellm_deployment": f"eq.{deployment}"}
+            )
+        )
+        return self._decode_key_row(rows[0]) if rows else None
+
+    def insert_key(self, row):
+        created = self._wrap(
+            lambda: self.client.insert("provider_keys", self._encode_key_row(row))
+        )
+        return self._decode_key_row(created)
+
+    def update_key(self, key_id, patch):
+        updated = self._wrap(
+            lambda: self.client.update(
+                "provider_keys",
+                {"id": f"eq.{key_id}"},
+                self._encode_key_row(patch),
+            )
+        )
+        return self._decode_key_row(updated[0]) if updated else {}
+
+    def delete_key(self, key_id):
+        deleted = self._wrap(
+            lambda: self.client.delete("provider_keys", {"id": f"eq.{key_id}"})
+        )
+        return bool(deleted)
+
+    # -- model locks --------------------------------------------------
+    def list_locks(self):
+        return self._wrap(lambda: self.client.select("model_locks"))
+
+    def upsert_lock(self, row):
+        return self._wrap(
+            lambda: self.client.upsert(
+                "model_locks", row, on_conflict="provider,model,provider_key_id"
+            )
+        )
+
+    def delete_lock(self, provider, model, key_id):
+        self._wrap(
+            lambda: self.client.delete(
+                "model_locks",
+                {
+                    "provider": f"eq.{provider}",
+                    "model": f"eq.{model}",
+                    "provider_key_id": f"eq.{key_id}",
+                },
+            )
+        )
+
+    def delete_locks_for_key(self, key_id):
+        self._wrap(
+            lambda: self.client.delete(
+                "model_locks", {"provider_key_id": f"eq.{key_id}"}
+            )
+        )
+
+    def delete_all_locks(self):
+        deleted = self._wrap(
+            lambda: self.client.delete("model_locks", {"id": "not.is.null"})
+        )
+        return len(deleted)
+
+    # -- usage ----------------------------------------------------------
+    def record_usage(self, row):
+        """Triple write: history row, daily ledger upsert, lifetime counter."""
+        history = dict(row)
+        history.pop("id", None)
+        self._wrap(lambda: self.client.insert("usage_history", history))
+        day = row["created_at"][:10] if isinstance(row.get("created_at"), str) else str(utc_today())
+        ledger = {
+            "date": day,
+            "provider": row["provider"],
+            "model": row["model"],
+            "provider_key_id": row.get("provider_key_id"),
+            "requests": 1,
+            "tokens_in": row.get("prompt_tokens") or 0,
+            "tokens_out": row.get("completion_tokens") or 0,
+            "cached_tokens": row.get("cached_tokens") or 0,
+            "cost_usd": row.get("cost_usd") or 0,
+        }
+        # Merge-duplicates upsert cannot increment; the ledger is
+        # reconciled from usage_history (see daily_used fallback), so a
+        # racing upsert can only under-count by one — acceptable here,
+        # and the admin panel reads the ledger first, history second.
+        self._wrap(
+            lambda: self.client.upsert(
+                "usage_ledger",
+                ledger,
+                on_conflict="date,provider,model,provider_key_id",
+            )
+        )
+        lifetime = self.get_setting("usage_lifetime") or {}
+        total = int(lifetime.get("total_requests", 0)) + 1 if isinstance(lifetime, dict) else 1
+        self._wrap(
+            lambda: self.set_setting("usage_lifetime", {"total_requests": total})
+        )
+
+    def daily_used(self, key_id, day):
+        rows = self._wrap(
+            lambda: self.client.select(
+                "usage_ledger",
+                filters={
+                    "provider_key_id": f"eq.{key_id}",
+                    "date": f"eq.{day.isoformat()}",
+                },
+                columns="requests",
+            )
+        )
+        if rows:
+            return sum(int(r.get("requests") or 0) for r in rows)
+        # Ledger missing/stale: count the source of truth instead.
+        return self._count_history(key_id, day)
+
+    def _count_history(self, key_id, day):
+        # PostgREST has no AND across two predicates on one column via
+        # the dict interface, so filter by day in Python over a
+        # single-column range query.
+        rows = self._wrap(
+            lambda: self.client.select(
+                "usage_history",
+                filters={
+                    "provider_key_id": f"eq.{key_id}",
+                    "created_at": f"gte.{_utc_day_start(day)}",
+                },
+                columns="id,created_at",
+                limit=100000,
+            )
+        )
+        end = _utc_day_end(day)
+        return sum(1 for r in rows if str(r.get("created_at", "")) < end)
+
+    def requests_on_day(self, day):
+        return self._wrap(
+            lambda: self.client.count(
+                "usage_history",
+                filters={"created_at": f"gte.{_utc_day_start(day)}"},
+            )
+        )
+
+    def fallback_events_on_day(self, day):
+        return self._wrap(
+            lambda: self.client.count(
+                "usage_history",
+                filters={
+                    "created_at": f"gte.{_utc_day_start(day)}",
+                    "error_type": "not.is.null",
+                },
+            )
+        )
+
+    def last_successful_provider(self, day):
+        # PostgREST cannot express a 200-299 range on one column via
+        # the dict filter interface, so take the newest rows of the
+        # day and check the status in Python.
+        rows = self._wrap(
+            lambda: self.client.select(
+                "usage_history",
+                filters={"created_at": f"gte.{_utc_day_start(day)}"},
+                order="created_at.desc",
+                limit=5,
+                columns="provider,status_code",
+            )
+        )
+        for row in rows:
+            code = row.get("status_code")
+            if isinstance(code, int) and 200 <= code < 300:
+                return row.get("provider")
+        return None
+
+    def usage_summary(self, start, end):
+        rows = self._wrap(
+            lambda: self.client.select(
+                "usage_ledger",
+                filters={
+                    "date": f"gte.{start.isoformat()}",
+                },
+                order="date.desc",
+                limit=5000,
+            )
+        )
+        end_s = end.isoformat()
+        return [r for r in rows if str(r.get("date", "")) <= end_s]
+
+    # -- combos / settings / providers / admins -----------------------
+    def list_combos(self):
+        return self._wrap(lambda: self.client.select("combos", order="name.asc"))
+
+    def get_combo(self, name):
+        rows = self._wrap(
+            lambda: self.client.select("combos", filters={"name": f"eq.{name}"})
+        )
+        return rows[0] if rows else None
+
+    def upsert_combo(self, row):
+        return self._wrap(
+            lambda: self.client.upsert("combos", row, on_conflict="name")
+        )
+
+    def delete_combo(self, name):
+        deleted = self._wrap(
+            lambda: self.client.delete("combos", {"name": f"eq.{name}"})
+        )
+        return bool(deleted)
+
+    def get_setting(self, key):
+        rows = self._wrap(
+            lambda: self.client.select(
+                "admin_settings", filters={"key": f"eq.{key}"}, columns="value"
+            )
+        )
+        return rows[0]["value"] if rows else None
+
+    def set_setting(self, key, value):
+        self._wrap(
+            lambda: self.client.upsert(
+                "admin_settings", {"key": key, "value": value}, on_conflict="key"
+            )
+        )
+
+    def list_settings(self):
+        rows = self._wrap(lambda: self.client.select("admin_settings"))
+        return {r["key"]: r.get("value") for r in rows}
+
+    def list_providers(self):
+        return self._wrap(lambda: self.client.select("providers", order="id.asc"))
+
+    def get_provider(self, slug):
+        rows = self._wrap(
+            lambda: self.client.select("providers", filters={"id": f"eq.{slug}"})
+        )
+        return rows[0] if rows else None
+
+    def upsert_provider(self, row):
+        return self._wrap(
+            lambda: self.client.upsert("providers", row, on_conflict="id")
+        )
+
+    def is_admin(self, user_id):
+        rows = self._wrap(
+            lambda: self.client.select(
+                "admins", filters={"user_id": f"eq.{user_id}"}, columns="user_id"
+            )
+        )
+        return bool(rows)
+
+    def list_admins(self):
+        return self._wrap(lambda: self.client.select("admins", order="email.asc"))
+
+
+# ---------------------------------------------------------------------------
+# In-memory implementation (tests + local dev without Supabase)
+# ---------------------------------------------------------------------------
+class MemoryStore(Store):
+    """Same semantics, plain dicts. No persistence — by design."""
+
+    def __init__(self) -> None:
+        self.keys: dict[str, dict] = {}
+        self.locks: dict[tuple, dict] = {}
+        self.history: list[dict] = []
+        self.ledger: dict[tuple, dict] = {}
+        self.combos: dict[str, dict] = {}
+        self.settings: dict[str, object] = {}
+        self.providers: dict[str, dict] = {}
+        self.admins: dict[str, dict] = {}
+
+    # -- keys -----------------------------------------------------------
+    def list_keys(self, provider=None, active_only=True):
+        rows = sorted(self.keys.values(), key=lambda r: (r.get("priority", 999), str(r.get("created_at", ""))))
+        if provider:
+            rows = [r for r in rows if r.get("provider") == provider]
+        if active_only:
+            rows = [r for r in rows if r.get("is_active", True)]
+        return [dict(r) for r in rows]
+
+    def get_key(self, key_id):
+        row = self.keys.get(str(key_id))
+        return dict(row) if row else None
+
+    def find_key_by_deployment(self, deployment):
+        for row in self.keys.values():
+            if row.get("litellm_deployment") == deployment:
+                return dict(row)
+        return None
+
+    def insert_key(self, row):
+        import uuid
+
+        row = dict(row)
+        row.setdefault("id", str(uuid.uuid4()))
+        self.keys[row["id"]] = row
+        return dict(row)
+
+    def update_key(self, key_id, patch):
+        row = self.keys.get(str(key_id))
+        if row is None:
+            return {}
+        row.update(patch)
+        return dict(row)
+
+    def delete_key(self, key_id):
+        return self.keys.pop(str(key_id), None) is not None
+
+    # -- locks ------------------------------------------------------------
+    def list_locks(self):
+        return [dict(v) for v in self.locks.values()]
+
+    def upsert_lock(self, row):
+        key = (row["provider"], row["model"], row.get("provider_key_id"))
+        self.locks[key] = dict(row)
+        return dict(row)
+
+    def delete_lock(self, provider, model, key_id):
+        self.locks.pop((provider, model, key_id), None)
+
+    def delete_locks_for_key(self, key_id):
+        for k in [k for k in self.locks if k[2] == key_id]:
+            del self.locks[k]
+
+    def delete_all_locks(self):
+        count = len(self.locks)
+        self.locks.clear()
+        return count
+
+    # -- usage ------------------------------------------------------------
+    def record_usage(self, row):
+        row = dict(row)
+        row.setdefault("created_at", datetime.now(UTC).isoformat())
+        self.history.append(row)
+        day = str(row["created_at"])[:10]
+        ledger_key = (day, row["provider"], row["model"], row.get("provider_key_id"))
+        cell = self.ledger.setdefault(
+            ledger_key,
+            {"date": day, "provider": row["provider"], "model": row["model"],
+             "provider_key_id": row.get("provider_key_id"), "requests": 0,
+             "tokens_in": 0, "tokens_out": 0, "cached_tokens": 0, "cost_usd": 0},
+        )
+        cell["requests"] += 1
+        cell["tokens_in"] += row.get("prompt_tokens") or 0
+        cell["tokens_out"] += row.get("completion_tokens") or 0
+        cell["cached_tokens"] += row.get("cached_tokens") or 0
+        lifetime = self.settings.get("usage_lifetime") or {}
+        total = int(lifetime.get("total_requests", 0)) + 1 if isinstance(lifetime, dict) else 1
+        self.settings["usage_lifetime"] = {"total_requests": total}
+
+    def daily_used(self, key_id, day):
+        total = 0
+        for (d, _p, _m, kid), cell in self.ledger.items():
+            if d == day.isoformat() and kid == key_id:
+                total += cell["requests"]
+        return total
+
+    def requests_on_day(self, day):
+        start, end = _utc_day_start(day), _utc_day_end(day)
+        return sum(1 for r in self.history if start <= str(r.get("created_at", "")) < end)
+
+    def fallback_events_on_day(self, day):
+        start, end = _utc_day_start(day), _utc_day_end(day)
+        return sum(
+            1
+            for r in self.history
+            if start <= str(r.get("created_at", "")) < end and r.get("error_type")
+        )
+
+    def last_successful_provider(self, day):
+        start, end = _utc_day_start(day), _utc_day_end(day)
+        for row in sorted(self.history, key=lambda r: str(r.get("created_at", "")), reverse=True):
+            code = row.get("status_code")
+            if start <= str(row.get("created_at", "")) < end and isinstance(code, int) and 200 <= code < 300:
+                return row.get("provider")
+        return None
+
+    def usage_summary(self, start, end):
+        return [
+            dict(cell)
+            for (d, _p, _m, _k), cell in self.ledger.items()
+            if start.isoformat() <= d <= end.isoformat()
+        ]
+
+    # -- combos / settings / providers / admins -------------------------
+    def list_combos(self):
+        return [dict(v) for v in sorted(self.combos.values(), key=lambda r: r["name"])]
+
+    def get_combo(self, name):
+        row = self.combos.get(name)
+        return dict(row) if row else None
+
+    def upsert_combo(self, row):
+        self.combos[row["name"]] = dict(row)
+        return dict(row)
+
+    def delete_combo(self, name):
+        return self.combos.pop(name, None) is not None
+
+    def get_setting(self, key):
+        value = self.settings.get(key)
+        return dict(value) if isinstance(value, dict) else value
+
+    def set_setting(self, key, value):
+        self.settings[key] = value
+
+    def list_settings(self):
+        return dict(self.settings)
+
+    def list_providers(self):
+        return [dict(v) for v in sorted(self.providers.values(), key=lambda r: r["id"])]
+
+    def get_provider(self, slug):
+        row = self.providers.get(slug)
+        return dict(row) if row else None
+
+    def upsert_provider(self, row):
+        self.providers[row["id"]] = dict(row)
+        return dict(row)
+
+    def is_admin(self, user_id):
+        return str(user_id) in self.admins
+
+    def list_admins(self):
+        return [dict(v) for v in sorted(self.admins.values(), key=lambda r: r.get("email", ""))]

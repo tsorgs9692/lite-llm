@@ -44,14 +44,19 @@ admin panel is for the owner only. Never make it public.
 ### 1. Supabase project (new accounts for this gateway)
 
 1. Create a project at https://supabase.com (free, no card).
-2. In the SQL editor, run `supabase/migrations/001_gateway.sql`.
-   It creates `provider_keys`, `model_locks`, `usage_history`,
-   `usage_ledger`, `combos` and `admin_settings`, with RLS on and
-   **no policies for `anon`/`authenticated`** — the frontend never
-   queries these tables directly.
+2. In the SQL editor, run `supabase/migrations/001_gateway.sql` and
+   then `supabase/migrations/002_gateway.sql` **in order**. 001 creates
+   `provider_keys`, `model_locks`, `usage_history`, `usage_ledger`,
+   `combos` and `admin_settings`; 002 adds the `providers` and `admins`
+   tables plus key metadata columns — with RLS on and **no policies
+   for `anon`/`authenticated`** — the frontend never queries these
+   tables directly.
 3. Create the ONE admin user: Authentication → Users → Add user
-   (custom email + password). Then turn OFF **"Allow new users to
-   sign up"** (Authentication → Providers → Email). Hiding a signup
+   (custom email + password). Then, in the SQL editor, register them:
+   `insert into public.admins (user_id, email) values ('<the user's
+   UUID from Auth>', '<their email>');` (see 002_gateway.sql for the
+   commented setup SQL). Then turn OFF **"Allow new users to sign
+   up"** (Authentication → Providers → Email). Hiding a signup
    button is not enough — anyone with the anon key can call signup
    directly if the toggle is on.
 4. Copy the project URL, anon key, service-role key and the
@@ -63,12 +68,18 @@ admin panel is for the owner only. Never make it public.
 
 1. Push this repo to GitHub (private).
 2. Render Dashboard → New → Blueprint → connect the repo.
-   `render.yaml` creates both services together.
+   `render.yaml` creates both services together. **Note:** Render's
+   Blueprint API (`POST /v1/blueprints`) rejects the call with
+   `400 "repo is required"` even when the repo is sent, so deploy
+   through the dashboard instead — the deep link works:
+   `https://dashboard.render.com/new/blueprint?repo=https://github.com/tsorgs9692/lite-llm`
+   (connect GitHub if asked, then apply).
 3. Set the env vars in the Render dashboard (see `.env.example` —
    **never commit a real `.env`**). `LITELLM_MASTER_KEY`,
    `LITELLM_SALT_KEY` and `ENCRYPTION_KEY` are generated for you;
    set `LITELLM_SALT_KEY` before the first DB write (it cannot be
-   changed afterwards).
+   changed afterwards). `ENCRYPTION_KEY` must be 64 hex chars
+   (32 bytes) — the gateway refuses to start without it.
 4. Set `GATEWAY_API_URL` to the deployed gateway URL, and `VITE_API_URL`
    for the admin static site.
 
@@ -100,10 +111,50 @@ Works with AntiGravity's custom-provider setting too (base URL +
 central key). Note: the gateway sleeps after 15 min idle on Render
 free — the first request after that takes ~30–60 s.
 
+## How the gateway is wired (one service, two processes)
+
+Render free gives ONE web service, so the admin backend and the
+router run **inside the same service as LiteLLM** — there is no
+second web service, worker or cron job. The container's entrypoint
+is the supervisor (`python3 -m server.supervisor`, see
+`Dockerfile`): it starts LiteLLM on `127.0.0.1:4000` and serves the
+gateway (router + admin backend) on `$PORT`. The gateway is the
+front door — every client request arrives there first:
+
+```
+client --> gateway ($PORT) --> router (fallback engine, Supabase state)
+                              --> LiteLLM (127.0.0.1:4000) --> upstream
+           gateway ($PORT) --> /api/admin/* (thin admin backend)
+           gateway ($PORT) --> everything else: reverse-proxy to LiteLLM
+```
+
+Why a sidecar-in-one-service and not a separate service: the free
+tier's 750 hours/month are pooled across services, a second service
+would double the idle-time burn and the cold-start pain, and the
+gateway needs the master key on localhost anyway. Full layer map,
+request data-flow and extension points: [`ARCHITECTURE.md`](ARCHITECTURE.md).
+
+### Local development
+
+```bash
+# 1. A LiteLLM to talk to (needs only the config + master key):
+LITELLM_MASTER_KEY=sk-test litellm --config litellm_config.yaml --port 4001
+
+# 2. The gateway, in-memory store (no Supabase, no secrets needed):
+LITELLM_URL=http://127.0.0.1:4001 python3 -m server.gateway_dev
+#    -- or with Supabase: set SUPABASE_URL + SUPABASE_ANON_KEY +
+#       SUPABASE_SERVICE_ROLE_KEY + ENCRYPTION_KEY (64 hex chars).
+
+# 3. Tests (no network, no Supabase, no LiteLLM):
+python3 -m unittest discover -s server/tests -t .
+```
+
 ## How fallback works
 
 See [`docs/fallback-design.md`](docs/fallback-design.md) for the full
-rules (taken from the 9Router reverse-engineering). Short version:
+rules (taken from the 9Router reverse-engineering) and
+[`ARCHITECTURE.md`](ARCHITECTURE.md) for where each rule lives in
+the code. Short version:
 
 - **Two nested loops:** all keys for ONE provider are tried before the
   chain advances to the next provider.
@@ -129,12 +180,15 @@ the Render static site. Login via Supabase Auth (GoTrue REST, no SDK);
 the token lives in memory only. It shows overview cards, per-key usage
 with daily used/limit bars, the fallback feed, a quota page with the
 05:30 IST reset countdown, combo (fallback chain) management, a
-custom-provider form, and the paid-fallback toggle.
+custom-provider form, and the paid-fallback toggle. The **Test** and
+enable/disable buttons are wired to `POST /api/admin/keys/{id}/test`
+and `/toggle`.
 
-**Status: the panel UI is written; it is UNTESTED against a live
-deployment.** Its `/api/admin/*` calls are served by the gateway's
-thin admin layer (next build step); until that exists the panel shows
-its error state. LiteLLM's own `/ui` already works today for
+**Status: built and unit-tested (64 tests, see `server/tests/`), but
+UNTESTED against a live deployment.** The `/api/admin/*` endpoints
+are served by the gateway's thin admin layer (`server/admin_api.py`,
+JWT + admins-table check on every call; plaintext keys are never
+returned — `key_last4` only). LiteLLM's own `/ui` also works for
 models/credentials/virtual keys.
 
 ## Honest risks — read before taking friends' keys
@@ -201,14 +255,10 @@ experiment, do that instead.
 
 ## What is NOT in this scaffold (deliberate)
 
-- The thin admin backend (`/api/admin/*`) — next step. LiteLLM's
-  own `/ui` covers models/credentials/virtual keys today.
-- The router wrapper enforcing the full error table, empty-200
-  failover and sticky round-robin — specified in
-  `docs/fallback-design.md`, to be built as a thin layer in front of
-  (or as LiteLLM Router callbacks on) the proxy.
 - RTK-style token compression, Caveman/Ponytail prompts, smart/fusion
-  combos — phase 2, only after the core gateway works.
+  combos — phase 2, only after the core gateway works. The hooks for
+  them exist (`server/hooks.py`, `server/router.py` returns 501 for
+  smart/fusion) — see `ARCHITECTURE.md` §"Phase-2 extension points".
 - Any real keys, tokens or passwords — placeholders only, everywhere.
   `grep` the repo before every commit if you are unsure.
 
@@ -216,12 +266,22 @@ experiment, do that instead.
 
 ```
 README.md                  this file
+ARCHITECTURE.md            layers, data-flow, where each 9Router rule lives,
+                           how to add a provider/model/rule, free-tier limits
 litellm_config.yaml        LiteLLM Proxy config (models, fallbacks, router settings)
 render.yaml                Render Blueprint: free web service + static site
-Dockerfile                 LiteLLM container (pin exact version + digest!)
+Dockerfile                 LiteLLM container + gateway server (pin exact version + digest!)
 .env.example               every variable as a placeholder (never commit .env)
 supabase/migrations/       001_gateway.sql — provider_keys, model_locks,
                            usage_history, usage_ledger, combos, admin_settings
+                           002_gateway.sql — providers, admins, key metadata
+server/                    gateway server (stdlib + cryptography only):
+                           gateway.py (front door), supervisor.py (entrypoint),
+                           gateway_dev.py (local dev), router.py (fallback
+                           engine), admin_api.py, providers.py, error_rules.py,
+                           quota.py, locks.py, store.py, supabase_client.py,
+                           litellm_client.py, crypto.py, config.py, seed.py,
+                           hooks.py (phase-2 extension point), tests/
 admin/                     private admin SPA (config.js, index.html, app.js)
 docs/fallback-design.md    9Router-derived routing rules LiteLLM can't express
 .gitignore                 .env, node_modules, dist, *.db, ...

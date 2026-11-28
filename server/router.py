@@ -1,0 +1,734 @@
+"""Router wrapper — the 9Router fallback engine in front of LiteLLM.
+
+LiteLLM owns execution/translation. This module owns everything
+LiteLLM cannot express (docs/fallback-design.md):
+
+  * Two nested loops — inner: ALL keys for one provider, in order;
+    outer: the combo (fallback chain) advances only when the inner
+    loop is exhausted.
+  * Key selection — fill-first by default (lowest priority healthy
+    key absorbs everything); round-robin opt-in, sticky limit 3.
+  * The error-classification table (server/error_rules.py): 429
+    exponential backoff, 401/402/403/404 fixed 2 min, unmatched
+    5xx/timeout 30 s transient, request-scoped 4xx NEVER cools.
+  * HTTP 200 with empty content triggers fallback (stream peeked
+    with a 45 s deadline; nothing is relayed to the client until
+    real content is seen).
+  * Per-model locks in Supabase (never in memory).
+  * Self-counted per-key daily quota (usage_ledger, UTC day).
+
+Request flow (see ARCHITECTURE.md for the diagram):
+  client -> gateway (/v1/chat/completions) -> Router.handle_chat()
+    -> resolve combo -> outer loop (steps) -> inner loop (keys)
+    -> LiteLLM per attempt (explicit deployment, master key)
+    -> classify / lock / record usage -> success or next attempt
+
+All durable state lives in the Store (Supabase). The only
+in-process state is the hook registry and short-lived request
+locals. A Render restart loses nothing.
+"""
+from __future__ import annotations
+
+import json
+import logging
+import time
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+
+from . import hooks as request_hooks
+from .error_rules import (
+    Classification,
+    classify,
+    is_daily_cap_error,
+)
+from .litellm_client import ChatResponse, LiteLLMClient, LiteLLMError
+from .locks import backoff_ms, format_retry_after, is_locked, lock_duration_ms, lock_until
+from .quota import is_exhausted, utc_today
+from .store import Store, utc_today as store_utc_today
+
+log = logging.getLogger("lite-llm.router")
+
+UTC = timezone.utc
+EMPTY_PEEK_DEADLINE_S = 45.0
+ESTIMATE_BUFFER_TOKENS = 2000
+COMBO_STRATEGIES = ("fallback", "round-robin")
+# Strategies named in the schema but deferred to phase 2.
+DEFERRED_STRATEGIES = ("smart", "fusion")
+
+
+@dataclass
+class ChatResult:
+    """What the gateway sends back to the client."""
+
+    status: int
+    headers: dict = field(default_factory=dict)
+    body: bytes | None = None
+    stream: object | None = None  # iterator of bytes (SSE), when streaming
+
+
+@dataclass
+class _AttemptOutcome:
+    """One attempt's classified result (internal)."""
+
+    kind: str  # "success" | "fallback" | "request_scoped" | "provider_exhausted"
+    response: ChatResponse | None = None
+    classification: Classification | None = None
+    error_text: str = ""
+    status: int = 0
+
+
+class Router:
+    def __init__(
+        self,
+        store: Store,
+        litellm: LiteLLMClient,
+        encryption_key: bytes,
+        *,
+        default_combo: str = "chat",
+    ) -> None:
+        self.store = store
+        self.litellm = litellm
+        self.encryption_key = encryption_key
+        self.default_combo = default_combo
+
+    # -- public entry point ----------------------------------------------
+    def handle_chat(self, payload: dict) -> ChatResult:
+        """Route one POST /v1/chat/completions request."""
+        if not isinstance(payload.get("messages"), list) or not payload["messages"]:
+            return self._error(400, "messages must be a non-empty list")
+        model = str(payload.get("model") or self.default_combo)
+        stream = bool(payload.get("stream"))
+
+        combo = self._resolve_combo(model)
+        if combo is None:
+            available = [c["name"] for c in self.store.list_combos()]
+            return self._error(
+                404,
+                f"unknown model or combo: {model!r} (available: {', '.join(available) or 'none'})",
+            )
+        strategy = str(combo.get("strategy") or "fallback")
+        if strategy in DEFERRED_STRATEGIES:
+            return self._error(
+                501,
+                f"combo strategy {strategy!r} is a phase-2 extension point "
+                "(see ARCHITECTURE.md); use 'fallback' or 'round-robin'",
+            )
+        if strategy not in COMBO_STRATEGIES:
+            strategy = "fallback"
+
+        # Hooks run once, on the final body before dispatch (RTK etc.).
+        body = request_hooks.apply_hooks(dict(payload))
+        steps = list(combo.get("steps") or [])
+        if strategy == "round-robin":
+            steps = self._rotate_combo(combo["name"], steps)
+        return self._run_combo(combo, steps, body, stream)
+
+    # -- combo resolution --------------------------------------------------
+    def _resolve_combo(self, model: str) -> dict | None:
+        combo = self.store.get_combo(model)
+        if combo is not None:
+            return combo
+        if "/" in model:
+            # A provider/model string is a one-step combo.
+            return {"name": model, "steps": [model], "strategy": "fallback"}
+        return None
+
+    @staticmethod
+    def _split_step(step: str) -> tuple[str, str]:
+        provider, _, model = str(step).partition("/")
+        return provider, model
+
+    def _rotate_combo(self, name: str, steps: list[str]) -> list[str]:
+        """Round-robin combo: rotate the starting index, sticky 1
+        request per index. Rotation state lives in admin_settings
+        (durable), not in memory."""
+        if len(steps) <= 1:
+            return steps
+        settings = self.store.get_setting("combo_rotation") or {}
+        if not isinstance(settings, dict):
+            settings = {}
+        state = settings.get(name) or {"index": 0, "uses": 0}
+        index = int(state.get("index", 0)) % len(steps)
+        uses = int(state.get("uses", 0)) + 1
+        # This request uses the CURRENT index; the stored index
+        # advances only once the sticky limit is reached.
+        if uses >= 1:  # sticky limit 1 per 9Router comboStickyRoundRobinLimit
+            next_index, next_uses = (index + 1) % len(steps), 0
+        else:
+            next_index, next_uses = index, uses
+        settings[name] = {"index": next_index, "uses": next_uses}
+        self.store.set_setting("combo_rotation", settings)
+        return steps[index:] + steps[:index]
+
+    # -- outer loop ---------------------------------------------------------
+    def _run_combo(
+        self, combo: dict, steps: list[str], body: dict, stream: bool
+    ) -> ChatResult:
+        settings = self.store.list_settings()
+        paid = settings.get("paid_fallback_enabled") or {}
+        grok_enabled = bool(isinstance(paid, dict) and paid.get("grok"))
+        first_request_scoped: ChatResult | None = None
+        last_error = "all providers failed"
+
+        for step in steps:
+            provider, model = self._split_step(step)
+            if provider == "xai" and not grok_enabled:
+                log.info("skipping paid step %s (paid fallback is off)", step)
+                continue
+            result = self._run_provider(provider, model, body, stream)
+            if result.kind == "success":
+                return self._success_result(result)
+            if result.kind == "request_scoped":
+                # Advance the combo; keep the FIRST such response to
+                # return verbatim if every step fails this way.
+                if first_request_scoped is None and result.response is not None:
+                    first_request_scoped = ChatResult(
+                        status=result.status,
+                        body=result.response.body,
+                        headers={"Content-Type": "application/json"},
+                    )
+                last_error = result.error_text or last_error
+                continue
+            if result.kind == "provider_exhausted":
+                last_error = result.error_text or last_error
+                continue
+            # "fallback": inner loop exhausted with fallback-eligible
+            # errors; the outer loop moves on.
+            last_error = result.error_text or last_error
+
+        if first_request_scoped is not None:
+            return first_request_scoped
+        retry_after = self._earliest_retry_after()
+        message = f"all fallbacks exhausted: {last_error}"
+        if retry_after is not None:
+            message += f" (reset after {format_retry_after(retry_after)})"
+            return self._error(
+                503, message, headers={"Retry-After": str(self._retry_after_seconds(retry_after))}
+            )
+        return self._error(503, message)
+
+    def _earliest_retry_after(self) -> datetime | None:
+        earliest = None
+        now = datetime.now(UTC)
+        for lock in self.store.list_locks():
+            until = lock.get("locked_until")
+            if not until:
+                continue
+            if isinstance(until, str):
+                until = datetime.fromisoformat(until.replace("Z", "+00:00"))
+            if until > now and (earliest is None or until < earliest):
+                earliest = until
+        return earliest
+
+    @staticmethod
+    def _retry_after_seconds(until: datetime) -> int:
+        return max(0, int((until - datetime.now(UTC)).total_seconds()))
+
+    # -- inner loop ---------------------------------------------------------
+    def _run_provider(
+        self, provider: str, model: str, body: dict, stream: bool
+    ) -> _AttemptOutcome:
+        keys = self._healthy_keys(provider, model)
+        if not keys:
+            return _AttemptOutcome(
+                kind="provider_exhausted",
+                error_text=f"no healthy keys for provider {provider!r} (all locked, exhausted or missing)",
+            )
+        strategy = self._provider_strategy(provider)
+        ordered = self._order_keys(provider, keys, strategy)
+        last_outcome: _AttemptOutcome | None = None
+        for key in ordered:
+            outcome = self._attempt(provider, model, key, body, stream)
+            if outcome.kind == "success":
+                return outcome
+            last_outcome = outcome
+            if outcome.kind == "request_scoped":
+                # Do NOT cool the key; stop the inner loop immediately
+                # (the combo layer advances to the next model).
+                return outcome
+            # Fallback-eligible: try the next key for this provider.
+        return last_outcome or _AttemptOutcome(
+            kind="provider_exhausted", error_text=f"all {provider} keys failed"
+        )
+
+    def _provider_strategy(self, provider: str) -> str:
+        settings = self.store.list_settings()
+        strategies = settings.get("provider_strategies") or {}
+        if isinstance(strategies, dict):
+            return str(strategies.get(provider, "fill-first"))
+        fallback = settings.get("fallback_strategy") or {}
+        if isinstance(fallback, dict):
+            return str(fallback.get("default", "fill-first"))
+        return "fill-first"
+
+    def _healthy_keys(self, provider: str, model: str) -> list[dict]:
+        """Keys for (provider, model) that are usable right now:
+        active, not model-locked, not daily-exhausted."""
+        today = utc_today()
+        locks = {
+            (lock.get("provider"), lock.get("model"), lock.get("provider_key_id")): lock
+            for lock in self.store.list_locks()
+        }
+        healthy = []
+        for key in self.store.list_keys(provider=provider, active_only=True):
+            key_model = key.get("model")
+            if key_model and key_model != model:
+                continue  # this key serves a different model
+            lock = locks.get((provider, model, key.get("id")))
+            if lock and is_locked(lock.get("locked_until")):
+                continue
+            used = self.store.daily_used(str(key["id"]), today)
+            if is_exhausted(used, key.get("daily_limit")):
+                continue
+            healthy.append(key)
+        return healthy
+
+    def _order_keys(self, provider: str, keys: list[dict], strategy: str) -> list[dict]:
+        if strategy == "round-robin":
+            return self._round_robin_order(keys)
+        # fill-first (default): lowest priority number wins, every time.
+        return sorted(keys, key=lambda k: (k.get("priority", 999), str(k.get("id"))))
+
+    @staticmethod
+    def _round_robin_order(keys: list[dict]) -> list[dict]:
+        """Sticky round-robin (9Router §3.2): the most-recently-used
+        key stays while its consecutive_use_count < sticky limit (3);
+        otherwise the least-recently-used key goes first."""
+        sticky = 3
+        ordered = sorted(
+            keys,
+            key=lambda k: str(k.get("last_used_at") or ""),
+            reverse=True,
+        )
+        if not ordered:
+            return ordered
+        mru = ordered[0]
+        if (mru.get("consecutive_use_count") or 0) < sticky:
+            return ordered
+        return ordered[1:] + [mru] if len(ordered) > 1 else ordered
+
+    # -- one attempt ---------------------------------------------------------
+    def _attempt(
+        self, provider: str, model: str, key: dict, body: dict, stream: bool
+    ) -> _AttemptOutcome:
+        deployment = key.get("litellm_deployment")
+        if not deployment:
+            return _AttemptOutcome(
+                kind="provider_exhausted",
+                error_text=f"key {key.get('label')} has no LiteLLM deployment registered",
+            )
+        try:
+            if stream:
+                status, _headers, chunks = self.litellm.chat_completions(
+                    deployment, body, stream=True
+                )
+                return self._handle_stream_attempt(provider, model, key, body, status, chunks)
+            response = self.litellm.chat_completions(deployment, body, stream=False)
+            assert isinstance(response, ChatResponse)
+            return self._handle_json_attempt(provider, model, key, body, response)
+        except LiteLLMError as exc:
+            # LiteLLM itself is unreachable: a local failure, not an
+            # upstream one. Do NOT cool the key; fail fast.
+            log.error("LiteLLM unreachable during %s attempt: %s", provider, exc)
+            return _AttemptOutcome(
+                kind="fallback",
+                error_text=f"gateway execution engine unreachable: {exc}",
+                status=502,
+                classification=Classification(action="transient", cooldown_ms=0, reason="litellm unreachable"),
+            )
+
+    def _handle_json_attempt(
+        self, provider: str, model: str, key: dict, body: dict, response: ChatResponse
+    ) -> _AttemptOutcome:
+        error_text = response.error_text() if response.status != 200 else ""
+        if response.status == 200:
+            data = response.json()
+            if not _has_usable_content(data):
+                # HTTP 200 with zero usable content: fallback trigger.
+                # Same as the streaming empty-200: a 30 s transient
+                # lock on this (provider, model, key) triple.
+                self._record_failure(
+                    provider, model, key, body, response.status,
+                    "empty 200 response (no usable content)", classification=None,
+                    error_type="upstream",
+                )
+                self._apply_lock_only(
+                    provider, model, key, 30_000, "empty 200 response",
+                    backoff_level=None,
+                )
+                return _AttemptOutcome(
+                    kind="fallback",
+                    error_text="upstream returned an empty 200 response",
+                    status=200,
+                    classification=Classification(
+                        action="transient", cooldown_ms=30_000, reason="empty 200"
+                    ),
+                )
+            self._record_success(provider, model, key, body, response)
+            return _AttemptOutcome(kind="success", response=response, status=200)
+
+        classification = classify(response.status, error_text)
+        if classification.action == "request_scoped":
+            self._record_failure(
+                provider, model, key, body, response.status, error_text,
+                classification=classification, error_type=None,
+            )
+            return _AttemptOutcome(
+                kind="request_scoped",
+                response=response,
+                status=response.status,
+                classification=classification,
+                error_text=error_text,
+            )
+        self._apply_failure(provider, model, key, body, response, classification, error_text)
+        return _AttemptOutcome(
+            kind="fallback",
+            status=response.status,
+            classification=classification,
+            error_text=error_text,
+        )
+
+    def _handle_stream_attempt(
+        self, provider: str, model: str, key: dict, body: dict,
+        status: int, chunks,
+    ) -> _AttemptOutcome:
+        if status != 200:
+            # Upstream error on a streaming call: drain the body for
+            # the error text, then classify like a JSON attempt.
+            raw = b"".join(chunks)
+            response = ChatResponse(status, {}, raw)
+            error_text = response.error_text()
+            classification = classify(status, error_text)
+            if classification.action == "request_scoped":
+                self._record_failure(
+                    provider, model, key, body, status, error_text,
+                    classification=classification, error_type=None,
+                )
+                return _AttemptOutcome(
+                    kind="request_scoped", response=response, status=status,
+                    classification=classification, error_text=error_text,
+                )
+            self._apply_failure(provider, model, key, body, response, classification, error_text)
+            return _AttemptOutcome(
+                kind="fallback", status=status,
+                classification=classification, error_text=error_text,
+            )
+
+        # Peek: buffer chunks until real content is seen, the stream
+        # ends, or the 45 s deadline passes. NOTHING is relayed to
+        # the client before the peek succeeds — an empty stream must
+        # fall back silently instead of sending the client an empty 200.
+        buffered: list[bytes] = []
+        seen_content = False
+        usage: dict | None = None
+        deadline = time.monotonic() + EMPTY_PEEK_DEADLINE_S
+        try:
+            for chunk in chunks:
+                buffered.append(chunk)
+                content, chunk_usage = _scan_sse_chunk(chunk)
+                if chunk_usage:
+                    usage = chunk_usage
+                if content:
+                    seen_content = True
+                    break
+                if time.monotonic() > deadline:
+                    break
+        except LiteLLMError as exc:
+            log.error("LiteLLM stream broke during %s attempt: %s", provider, exc)
+            return _AttemptOutcome(
+                kind="fallback",
+                error_text=f"gateway execution engine unreachable: {exc}",
+                status=502,
+                classification=Classification(action="transient", cooldown_ms=0, reason="litellm unreachable"),
+            )
+
+        if not seen_content:
+            # Empty 200 on a stream: fall back; the client never saw it.
+            self._record_failure(
+                provider, model, key, body, 200,
+                "empty 200 stream (no content within 45 s)", classification=None,
+                error_type="upstream",
+            )
+            self._apply_lock_only(
+                provider, model, key, 30_000, "empty 200 stream", backoff_level=None
+            )
+            return _AttemptOutcome(
+                kind="fallback",
+                error_text="upstream returned an empty 200 stream",
+                status=200,
+                classification=Classification(
+                    action="transient", cooldown_ms=30_000, reason="empty 200 stream"
+                ),
+            )
+
+        # Content seen: relay the buffered chunks, then the rest.
+        # Usage arrives in the final chunk (include_usage); collect
+        # it as the relay runs and record the request when done.
+        def relay():
+            nonlocal usage
+            try:
+                for chunk in buffered:
+                    yield chunk
+                for chunk in chunks:
+                    _content, chunk_usage = _scan_sse_chunk(chunk)
+                    if chunk_usage:
+                        usage = chunk_usage
+                    yield chunk
+            finally:
+                self._record_stream_success(provider, model, key, body, usage)
+
+        return _AttemptOutcome(
+            kind="success",
+            status=200,
+            response=_StreamResponse(relay()),
+        )
+
+    # -- success / failure bookkeeping --------------------------------------
+    def _record_success(
+        self, provider: str, model: str, key: dict, body: dict, response: ChatResponse
+    ) -> None:
+        usage = _canonical_usage(response.json().get("usage"))
+        if usage is None:
+            usage, estimated = _estimate_usage(body, response.body.decode("utf-8", "replace")), True
+        else:
+            estimated = False
+        self._write_success(provider, model, key, body, usage, estimated, response.status)
+
+    def _record_stream_success(
+        self, provider: str, model: str, key: dict, body: dict, usage: dict | None
+    ) -> None:
+        if usage is not None:
+            canonical = _canonical_usage(usage)
+            estimated = False
+        else:
+            canonical, estimated = _estimate_usage(body, ""), True
+        self._write_success(provider, model, key, body, canonical, estimated, 200)
+
+    def _write_success(
+        self, provider: str, model: str, key: dict, body: dict,
+        usage: dict, estimated: bool, status: int,
+    ) -> None:
+        now = datetime.now(UTC).isoformat()
+        self.store.record_usage(
+            {
+                "created_at": now,
+                "provider": provider,
+                "model": model,
+                "provider_key_id": key.get("id"),
+                "endpoint": "/v1/chat/completions",
+                "prompt_tokens": usage.get("prompt_tokens"),
+                "completion_tokens": usage.get("completion_tokens"),
+                "cached_tokens": usage.get("cached_tokens"),
+                "cost_usd": 0,
+                "status_code": status,
+                "error_type": None,
+                "estimated": estimated,
+            }
+        )
+        # Success clears this model's lock and resets backoff.
+        self.store.delete_lock(provider, model, str(key.get("id")))
+        self.store.update_key(
+            str(key["id"]),
+            {
+                "backoff_level": 0,
+                "last_used_at": now,
+                "consecutive_use_count": (key.get("consecutive_use_count") or 0) + 1,
+                "test_status": "active",
+                "last_error": None,
+                "error_code": None,
+                "status": "active",
+            },
+        )
+
+    def _record_failure(
+        self, provider: str, model: str, key: dict, body: dict, status: int,
+        error_text: str, *, classification: Classification | None, error_type: str | None,
+    ) -> None:
+        now = datetime.now(UTC).isoformat()
+        self.store.record_usage(
+            {
+                "created_at": now,
+                "provider": provider,
+                "model": model,
+                "provider_key_id": key.get("id"),
+                "endpoint": "/v1/chat/completions",
+                "prompt_tokens": None,
+                "completion_tokens": None,
+                "cached_tokens": None,
+                "cost_usd": 0,
+                "status_code": status,
+                "error_type": error_type,
+                "estimated": False,
+            }
+        )
+        patch: dict = {
+            "last_error": (error_text or "")[:200],
+            "error_code": status,
+            "last_error_at": now,
+        }
+        if classification is not None and classification.action == "backoff":
+            patch["backoff_level"] = min((key.get("backoff_level") or 0) + 1, 15)
+        if is_daily_cap_error(error_text):
+            patch["status"] = "cooldown"
+        self.store.update_key(str(key["id"]), patch)
+
+    def _apply_failure(
+        self, provider: str, model: str, key: dict, body: dict,
+        response: ChatResponse, classification: Classification, error_text: str,
+    ) -> None:
+        error_type = _error_type_for(classification, error_text)
+        self._record_failure(
+            provider, model, key, body, response.status, error_text,
+            classification=classification, error_type=error_type,
+        )
+        duration = lock_duration_ms(classification, (key.get("backoff_level") or 0) + 1)
+        if duration > 0:
+            self._apply_lock_only(
+                provider, model, key, duration,
+                classification.reason or error_text[:100],
+                backoff_level=(key.get("backoff_level") or 0) + 1,
+            )
+
+    def _apply_lock_only(
+        self, provider: str, model: str, key: dict, duration_ms: int,
+        reason: str, *, backoff_level: int | None,
+    ) -> None:
+        until = lock_until(duration_ms)
+        level = backoff_level if backoff_level is not None else (key.get("backoff_level") or 0)
+        self.store.upsert_lock(
+            {
+                "provider": provider,
+                "model": model,
+                "provider_key_id": key.get("id"),
+                "locked_until": until.isoformat(),
+                "backoff_level": level,
+                "reason": reason[:200],
+            }
+        )
+
+    # -- result helpers -------------------------------------------------------
+    def _success_result(self, outcome: _AttemptOutcome) -> ChatResult:
+        if isinstance(outcome.response, _StreamResponse):
+            return ChatResult(
+                status=200,
+                headers={"Content-Type": "text/event-stream", "Cache-Control": "no-cache"},
+                stream=outcome.response.chunks,
+            )
+        response = outcome.response
+        assert response is not None
+        return ChatResult(
+            status=response.status,
+            headers={"Content-Type": "application/json"},
+            body=response.body,
+        )
+
+    @staticmethod
+    def _error(status: int, message: str, headers: dict | None = None) -> ChatResult:
+        body = json.dumps(
+            {"error": {"message": message, "type": "gateway_error", "code": status}}
+        ).encode("utf-8")
+        merged = {"Content-Type": "application/json"}
+        if headers:
+            merged.update(headers)
+        return ChatResult(status=status, headers=merged, body=body)
+
+
+class _StreamResponse:
+    """Wrapper so the router can return a streaming success."""
+
+    def __init__(self, chunks) -> None:
+        self.chunks = chunks
+
+
+# -- helpers ------------------------------------------------------------------
+def _has_usable_content(data: dict) -> bool:
+    """A non-streaming response is usable when any choice carries
+    message content or tool calls. An empty string with no tool
+    calls is an empty 200."""
+    choices = data.get("choices") or []
+    for choice in choices:
+        message = choice.get("message") or {}
+        if (message.get("content") or "").strip():
+            return True
+        if message.get("tool_calls"):
+            return True
+    return False
+
+
+def _scan_sse_chunk(chunk: bytes) -> tuple[bool, dict | None]:
+    """Inspect one SSE chunk: does it carry content, and does it
+    carry a final usage object? Returns (has_content, usage|None)."""
+    has_content = False
+    usage = None
+    try:
+        text = chunk.decode("utf-8", "replace")
+    except Exception:
+        return False, None
+    for line in text.splitlines():
+        line = line.strip()
+        if not line.startswith("data:"):
+            continue
+        payload = line[5:].strip()
+        if payload in ("", "[DONE]"):
+            continue
+        try:
+            data = json.loads(payload)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(data.get("usage"), dict):
+            usage = data["usage"]
+        for choice in data.get("choices") or []:
+            delta = choice.get("delta") or choice.get("message") or {}
+            if (delta.get("content") or "").strip():
+                has_content = True
+            if delta.get("tool_calls"):
+                has_content = True
+    return has_content, usage
+
+
+def _canonical_usage(usage: object) -> dict | None:
+    """Canonicalise a provider usage object (9Router §3.5):
+    prompt_tokens INCLUDES cache-read + cache-creation;
+    cached_tokens is the cache-read subset."""
+    if not isinstance(usage, dict):
+        return None
+    prompt = usage.get("prompt_tokens")
+    completion = usage.get("completion_tokens")
+    if prompt is None and completion is None:
+        return None
+    details = usage.get("prompt_tokens_details") or {}
+    cached = (
+        details.get("cached_tokens")
+        or usage.get("prompt_cache_hit_tokens")
+        or 0
+    )
+    return {
+        "prompt_tokens": int(prompt or 0),
+        "completion_tokens": int(completion or 0),
+        "cached_tokens": int(cached or 0),
+    }
+
+
+def _estimate_usage(request_body: dict, response_text: str) -> dict:
+    """Chars/4 estimation when the provider omits usage
+    (flagged estimated=true, +2000-token prompt buffer)."""
+    prompt = len(json.dumps(request_body, default=str)) // 4 + ESTIMATE_BUFFER_TOKENS
+    completion = len(response_text or "") // 4
+    return {
+        "prompt_tokens": prompt,
+        "completion_tokens": completion,
+        "cached_tokens": 0,
+    }
+
+
+def _error_type_for(classification: Classification, error_text: str) -> str:
+    if is_daily_cap_error(error_text):
+        return "daily_cap"
+    if classification.action == "backoff":
+        text = (error_text or "").lower()
+        if "per minute" in text or "per-minute" in text or "rpm" in text:
+            return "per_minute"
+        return "upstream"
+    if classification.action == "fixed":
+        return "billing" if "402" in (error_text or "") else "auth"
+    return "upstream"

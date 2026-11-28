@@ -1,12 +1,13 @@
 // lite-llm admin panel — app logic (vanilla JS, no build step, no SDK).
 //
-// STATUS: UNTESTED against a live deployment. The UI structure, the
+// STATUS: the /api/admin/* endpoints are BUILT (server/admin_api.py,
+// unit-tested in server/tests/test_admin_api.py) but the panel is
+// still UNTESTED against a live deployment. The UI structure, the
 // GoTrue login flow and the countdown math are written from the
 // research report (§6.3/§6.4) and the 9Router dashboard page list
-// (§5.4); the /api/admin/* backend endpoints do not exist yet — they
-// are implemented by the gateway's thin admin layer (or LiteLLM's
-// management APIs behind it) in the next step. Until then every data
-// fetch below will 404 and the panel will show its error state.
+// (§5.4). If a fetch below 404s against a live deploy, the panel
+// shows its error state — check the gateway is running and
+// GATEWAY_API_URL is set in admin/config.js.
 //
 // Auth: Supabase Auth via the GoTrue REST API directly (no JS SDK).
 //   POST {supabaseUrl}/auth/v1/token?grant_type=password
@@ -100,9 +101,32 @@
         "<td>" + used + '<div class="bar"><div style="width:' + pct + '%"></div></div></td>' +
         "<td>" + esc(k.last_error || "") + "</td>" +
         '<td><button data-test="' + esc(k.id) + '">Test</button> ' +
-        '<button data-toggle="' + esc(k.id) + '">' + (k.is_active ? "Disable" : "Enable") + "</button></td></tr>";
+        '<button data-toggle="' + esc(k.id) + '" data-active="' + (k.is_active ? "1" : "0") + '">' +
+        (k.is_active ? "Disable" : "Enable") + "</button></td></tr>";
     }).join("") || '<tr><td colspan="7" class="muted">No keys yet.</td></tr>';
   }
+
+  // --- Per-key Test / enable-disable (delegated: rows are re-rendered). ---
+  $("keys-body").addEventListener("click", async function (e) {
+    var btn = e.target.closest("button");
+    if (!btn) return;
+    var id = btn.getAttribute("data-test") || btn.getAttribute("data-toggle");
+    if (!id) return;
+    btn.disabled = true;
+    try {
+      if (btn.hasAttribute("data-test")) {
+        var res = await api("/api/admin/keys/" + encodeURIComponent(id) + "/test",
+                            { method: "POST", body: "{}" });
+        alert("Key test: " + (res.test_status || res.message || "unknown"));
+      } else {
+        var next = btn.getAttribute("data-active") !== "1";
+        await api("/api/admin/keys/" + encodeURIComponent(id) + "/toggle",
+                  { method: "POST", body: JSON.stringify({ is_active: next }) });
+        loadAll(); // re-render: the button label + status flip together
+      }
+    } catch (err) { alert("Request failed: " + err.message); }
+    finally { btn.disabled = false; }
+  });
 
   function renderQuota(keys) {
     $("quota-list").innerHTML = keys.map(function (k) {
@@ -137,7 +161,7 @@
     if (el) el.textContent = h + "h " + String(m).padStart(2, "0") + "m " + String(s).padStart(2, "0") + "s";
   }
 
-  // --- Add key / custom provider / settings (backend endpoints TBD) ---
+  // --- Add key / custom provider / settings ---
   $("add-key-form").addEventListener("submit", async function (e) {
     e.preventDefault();
     $("form-error").textContent = "";
