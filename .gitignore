@@ -1,0 +1,14 @@
+# Secrets and build artefacts — never commit these.
+.env
+.env.*
+!.env.example
+node_modules/
+dist/
+__pycache__/
+*.db
+*.db-wal
+*.db-shm
+.DS_Store
+*.log
+.vscode/
+.idea/
