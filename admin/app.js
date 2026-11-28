@@ -227,6 +227,7 @@
       setPill($("pill-gateway"), "gateway: ok", "ok");
       setPill($("pill-supabase"), "supabase: " + (health.supabase ? "connected" : "down"),
               health.supabase ? "ok" : "bad");
+      renderSyncNote(health.render_sync);
       banner("");
       renderOverview(results[1]);
     } catch (err) {
@@ -235,6 +236,39 @@
       banner("Backend unreachable: " + err.message +
         " — the gateway sleeps after 15 min idle on Render free; wait ~30 s and it recovers on its own.", "error");
     }
+  }
+
+  // --- Render env-var mirror status (server/render_sync.py) ---
+  // The panel's Keys section carries a persistent note: on when the
+  // backend mirrors dashboard-added keys into Render env vars, off
+  // when RENDER_API_KEY is not set on the gateway (keys still work
+  // immediately from Supabase — only the mirror is missing).
+  function renderSyncNote(status) {
+    var el = $("render-sync-note");
+    if (!el) return;
+    if (!status) { el.textContent = ""; return; }
+    if (status.enabled) {
+      el.textContent = "Render sync is ON — keys added here are also saved to " +
+        "Render env vars on lite-llm-gateway. Each change redeploys the " +
+        "gateway (~30–60 s cold start on the free tier).";
+    } else {
+      el.textContent = "Render sync is OFF — keys added here work immediately " +
+        "from Supabase, but are NOT mirrored to Render. To turn it on, " +
+        "add RENDER_API_KEY (your Render API key) as an env var on " +
+        "lite-llm-gateway in the Render dashboard.";
+    }
+  }
+
+  // One-line rendering of a render_sync result object (the field
+  // POST /api/admin/keys and DELETE /api/admin/keys/{id} return).
+  // Returns [bannerText, bannerClass]: "info" for ok/disabled, and
+  // "error" for failed/slots_full so a broken mirror is unmissable.
+  function renderSyncBanner(sync) {
+    if (!sync) return ["", "info"];
+    if (sync.status === "ok") return [sync.message || "", "info"];
+    if (sync.status === "disabled" || sync.status === "skipped" ||
+        sync.status === "not_found") return [sync.message || "", "info"];
+    return [sync.message || "Render sync failed.", "error"];
   }
 
   function renderOverview(overview) {
@@ -339,20 +373,40 @@
         loadAll();
       } else if (btn.hasAttribute("data-delete")) {
         if (!confirm("Delete this key? It leaves rotation immediately. This cannot be undone.")) return;
-        await api("/api/admin/keys/" + encodeURIComponent(id), { method: "DELETE" });
-        loadAll();
+        var delRes = await api("/api/admin/keys/" + encodeURIComponent(id), { method: "DELETE" });
+        // The mirror removes the matching Render env var too; a
+        // failed mirror leaves the key deleted from Supabase but
+        // possibly still in Render — say so plainly. The banner is
+        // set AFTER loadAll() because a successful refresh clears
+        // it (see loadAll).
+        var delSync = renderSyncBanner(delRes && delRes.render_sync);
+        await loadAll();
+        if (delSync[0] && delRes.render_sync && delRes.render_sync.status !== "ok" &&
+            delRes.render_sync.status !== "not_found") {
+          banner("Key deleted from the gateway. " + delSync[0], delSync[1]);
+        }
       } else if (btn.hasAttribute("data-rotate")) {
         var row = btn.closest("tr");
         var provider = row ? row.children[1].textContent : "";
         var label = row ? row.children[2].textContent : "";
         var fresh = prompt("Paste the NEW key for " + label + " (" + provider + "). The old key is deleted only after the new one validates.");
         if (!fresh) return;
-        await api("/api/admin/keys", {
+        // Rotate = add (mirrors the new key to Render) then delete
+        // (removes the old key's Render var when it matches). Both
+        // sync results are reported, like the Add form does.
+        var rotAdd = await api("/api/admin/keys", {
           method: "POST",
           body: JSON.stringify({ provider: provider, label: label, key: fresh.trim() }),
         });
-        await api("/api/admin/keys/" + encodeURIComponent(id), { method: "DELETE" });
-        loadAll();
+        var rotDel = await api("/api/admin/keys/" + encodeURIComponent(id), { method: "DELETE" });
+        var rotSync = renderSyncBanner(rotAdd && rotAdd.render_sync);
+        var rotDelSync = renderSyncBanner(rotDel && rotDel.render_sync);
+        await loadAll();
+        var rotMsg = "Key rotated — the new key is in rotation now.";
+        if (rotSync[1] === "error") rotMsg += " " + rotSync[0];
+        else if (rotDelSync[1] === "error") rotMsg += " " + rotDelSync[0];
+        else if (rotSync[0]) rotMsg += " " + rotSync[0];
+        banner(rotMsg, (rotSync[1] === "error" || rotDelSync[1] === "error") ? "error" : "info");
       }
     } catch (err) { alert("Request failed: " + err.message); }
     finally { btn.disabled = false; }
@@ -368,7 +422,7 @@
     var btn = e.target.querySelector("button[type=submit]");
     btn.disabled = true;
     try {
-      await api("/api/admin/keys", {
+      var added = await api("/api/admin/keys", {
         method: "POST",
         body: JSON.stringify({
           provider: $("add-provider").value,
@@ -383,8 +437,16 @@
       });
       $("add-key").value = "";
       $("add-label").value = "";
-      banner("Key added — it is in rotation now.", "info");
-      loadAll();
+      // The key is in rotation now (Supabase is the source of
+      // truth). The render_sync field says whether the Render
+      // env-var mirror also took it — surface failures plainly.
+      // The banner is set AFTER loadAll() because a successful
+      // refresh clears it (see loadAll).
+      var sync = renderSyncBanner(added && added.render_sync);
+      var msg = "Key added — it is in rotation now." +
+        (sync[0] ? " " + sync[0] : "");
+      await loadAll();
+      banner(msg, sync[1]);
     } catch (err) { $("form-error").textContent = err.message; }
     finally { btn.disabled = false; }
   });

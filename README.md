@@ -121,6 +121,20 @@ the admin panel itself is for the owner only (Supabase Auth login).
    only add requests when they belong to different accounts. Env-based
    keys are seeded at startup too: `OPENROUTER_API_KEY_1/2/3`,
    `NVIDIA_API_KEY` (+ `_2`/`_3`), `GEMINI_API_KEY` (+ `_2`/`_3`).
+   **Render mirror (2026-11-28):** a key added here is ALSO saved
+   automatically as a Render env var on `lite-llm-gateway`
+   (`OPENROUTER_API_KEY_1/2/3`, `NVIDIA_API_KEY[_2/_3]`,
+   `GEMINI_API_KEY[_2/_3]`, `XAI_API_KEY` — same value reused if
+   already there, else the next free numbered slot; nothing is
+   overwritten when all 3 slots are full). Supabase stays the source
+   of truth: if the mirror fails, the key still works immediately
+   and the panel shows a clear warning. Deleting a key removes its
+   Render var too, but only when the value matches exactly.
+   One-time setup: add your Render API key as the `RENDER_API_KEY`
+   env var on `lite-llm-gateway` (Render dashboard → Account
+   Settings → API Keys). Without it the mirror stays off and the
+   panel says so. Note: changing env vars redeploys the gateway
+   (~30–60 s cold start on the free tier).
 4. Central keys — the key(s) clients use. The value of the
    `LITELLM_MASTER_KEY` env var (Render dashboard → Environment)
    always works, as the break-glass key. You can also create

@@ -53,6 +53,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from . import crypto
 from .admin_api import AdminAPI
 from .config import Config
+from .render_sync import RenderSync
 from .router import Router
 from .store import Store, StoreError
 from .upstream import UpstreamClient
@@ -88,7 +89,17 @@ class Gateway:
             timeout=10,
         )
         self.router = Router(store, self.upstream, config.encryption_key)
-        self.admin = AdminAPI(store, self.supabase, config.encryption_key)
+        # Dashboard -> Render env-var mirror (server/render_sync.py).
+        # Always constructed; enabled is False without a token, and
+        # the admin panel reports that state instead of failing.
+        self.render_sync = RenderSync(
+            config.render_api_key or "",
+            config.render_service_id,
+            base_url=config.render_api_base,
+        )
+        self.admin = AdminAPI(
+            store, self.supabase, config.encryption_key, render_sync=self.render_sync
+        )
         # The central client key: the LITELLM_MASTER_KEY env value.
         # (The name is kept so the Render env contract does not
         # change; in this build it is ONLY a client key.)
@@ -315,6 +326,9 @@ def make_handler(gateway: Gateway):
             payload = {
                 "supabase_url": config.supabase_url or "",
                 "supabase_anon_key": config.supabase_anon_key or "",
+                # Non-secret capability flag: the panel shows a
+                # "Render sync needs RENDER_API_KEY" note when off.
+                "render_sync_enabled": gateway.render_sync.enabled,
             }
             body = json.dumps(payload).encode("utf-8")
             headers = {

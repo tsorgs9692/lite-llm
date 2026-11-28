@@ -151,10 +151,81 @@ class AdminAPI:
         store: Store,
         supabase: SupabaseClient,
         encryption_key: bytes,
+        render_sync=None,
     ) -> None:
         self.store = store
         self.supabase = supabase
         self.encryption_key = encryption_key
+        # Optional Render env-var mirror (server/render_sync.py):
+        # an object with sync_add(provider, value) / sync_delete
+        # (provider, value) returning render_sync dicts, or None
+        # (mirror disabled — the panel says so). The mirror is
+        # best-effort and NEVER fails a key add/delete; see
+        # _sync_add_best_effort / _sync_delete_best_effort.
+        self.render_sync = render_sync
+
+    # -- Render env-var mirror (best-effort, never raises) -----------
+    def _render_sync_status(self) -> dict:
+        if self.render_sync is None:
+            return {"enabled": False, "service_id": None}
+        try:
+            return self.render_sync.status()
+        except Exception:  # noqa: BLE001 — status must never fail a call
+            return {"enabled": False, "service_id": None}
+
+    def _sync_add_best_effort(self, provider: str, key: str) -> dict:
+        """Mirror an added key into Render env vars. The Supabase
+        add already succeeded when this runs; any failure here only
+        changes the render_sync dict the panel shows."""
+        if self.render_sync is None:
+            return {
+                "status": "disabled",
+                "env_var": None,
+                "message": (
+                    "Render sync is off — set RENDER_API_KEY on the "
+                    "lite-llm-gateway service to mirror keys into "
+                    "Render env vars automatically."
+                ),
+            }
+        try:
+            return self.render_sync.sync_add(provider, key)
+        except Exception:  # noqa: BLE001 — mirror must never fail the add
+            log.exception("render sync (add) failed unexpectedly")
+            return {
+                "status": "failed",
+                "env_var": None,
+                "message": (
+                    "Render sync failed (unexpected error) — the key "
+                    "is live from Supabase; it is NOT yet in Render "
+                    "env vars."
+                ),
+            }
+
+    def _sync_delete_best_effort(self, provider: str, key: str) -> dict:
+        """Mirror a deleted key out of Render env vars (only when
+        the env var's value matches exactly). Best-effort, as above."""
+        if self.render_sync is None:
+            return {
+                "status": "disabled",
+                "env_var": None,
+                "message": (
+                    "Render sync is off — the Render env var was not "
+                    "checked; remove it in Render if it exists."
+                ),
+            }
+        try:
+            return self.render_sync.sync_delete(provider, key)
+        except Exception:  # noqa: BLE001 — mirror must never fail the delete
+            log.exception("render sync (delete) failed unexpectedly")
+            return {
+                "status": "failed",
+                "env_var": None,
+                "message": (
+                    "Render sync failed (unexpected error) — the key "
+                    "is deleted from Supabase but may still be in "
+                    "Render env vars."
+                ),
+            }
 
     # -- dispatch ---------------------------------------------------------
     def dispatch(
@@ -305,12 +376,14 @@ class AdminAPI:
             "fallback_events_today": fallbacks,
             "keys": keys,
             "combos": combos,
+            "render_sync": self._render_sync_status(),
         }
 
     def health(self) -> dict:
         return {
             "status": "ok",
             "supabase": self.supabase.ping(),
+            "render_sync": self._render_sync_status(),
         }
 
     def database(self) -> dict:
@@ -402,7 +475,11 @@ class AdminAPI:
         )
         # No registration step: the router resolves store rows at
         # request time, so the key joins the rotation immediately.
-        return self._key_view(row)
+        # Best-effort Render mirror afterwards (never fails the add):
+        # the key is live from Supabase even if the mirror fails.
+        view = self._key_view(row)
+        view["render_sync"] = self._sync_add_best_effort(provider, key)
+        return view
 
     def add_provider(self, data: dict) -> dict:
         name = str(data.get("name") or "").strip()
@@ -426,7 +503,13 @@ class AdminAPI:
             daily_limit=None,
             meta={"display_name": name, "base_url": base_url, "model": model},
         )
-        return self._key_view(row)
+        # Custom providers have no Render env slot (seed.py never
+        # seeds them), so the mirror reports "skipped" — Supabase
+        # stays their only store. The field is attached anyway so
+        # the panel can say so plainly.
+        view = self._key_view(row)
+        view["render_sync"] = self._sync_add_best_effort("custom", key)
+        return view
 
     def test_key(self, key_id: str) -> dict:
         key = self._get_key_or_404(key_id)
@@ -465,8 +548,23 @@ class AdminAPI:
 
     def delete_key(self, key_id: str) -> dict:
         key = self._get_key_or_404(key_id)
+        # Decrypt BEFORE deleting: the mirror needs the plaintext to
+        # match the Render env var's value exactly. A row that cannot
+        # be decrypted simply skips the mirror (the Supabase delete
+        # still goes ahead).
+        try:
+            plaintext = crypto.decrypt_key(
+                key["encrypted_key"], self.encryption_key
+            )
+        except crypto.DecryptError:
+            plaintext = None
         self.store.delete_key(key_id)
-        return {"deleted": True, "id": key_id}
+        result: dict = {"deleted": True, "id": key_id}
+        if plaintext is not None:
+            result["render_sync"] = self._sync_delete_best_effort(
+                str(key.get("provider") or ""), plaintext
+            )
+        return result
 
     def upsert_combo(self, data: dict) -> dict:
         name = str(data.get("name") or "").strip()

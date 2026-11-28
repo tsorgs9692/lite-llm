@@ -15,6 +15,13 @@ Environment variables (see .env.example for the full list):
     PORT (Render injects it; default 4000 for local dev),
     ADMIN_ALLOWED_ORIGINS (comma-separated, default "*"),
     GATEWAY_REQUEST_TIMEOUT (seconds, default 120).
+    RENDER_API_KEY (Render API token — enables the dashboard ->
+    Render env-var mirror, server/render_sync.py; optional, the
+    gateway works without it and the panel says so),
+    RENDER_SERVICE_ID (Render service id mirrored into; default
+    is the lite-llm-gateway service),
+    RENDER_API_BASE (Render API base URL; default
+    https://api.render.com/v1).
 """
 from __future__ import annotations
 
@@ -54,6 +61,14 @@ class Config:
         self.litellm_master_key = _get("LITELLM_MASTER_KEY")
         self.admin_allowed_origins = _get("ADMIN_ALLOWED_ORIGINS") or "*"
         self.request_timeout = _get_int("GATEWAY_REQUEST_TIMEOUT", 120)
+        # Render env-var mirror (server/render_sync.py). Optional:
+        # without RENDER_API_KEY the mirror is disabled and the
+        # panel says so; the gateway itself never needs it.
+        self.render_api_key = _get("RENDER_API_KEY")
+        self.render_service_id = (
+            _get("RENDER_SERVICE_ID") or "srv-dc5c23c9v7es73a0lgu0"
+        )
+        self.render_api_base = _get("RENDER_API_BASE") or "https://api.render.com/v1"
 
         if require_secrets:
             missing = [

@@ -76,6 +76,23 @@ def seed_env_keys(store: Store, encryption_key: bytes) -> int:
         existing = store.find_key_by_deployment(deployment)
         if existing is not None and existing.get("key_last4") == crypto.key_last4(value):
             continue
+        # Dashboard -> Render mirror (server/render_sync.py): a key
+        # added in the panel is ALSO written to this env var, so on
+        # the redeploy that the env change triggers, this env key
+        # already has a dashboard row (different deployment name,
+        # same plaintext). Seeding a second row would rotate the
+        # SAME key twice (two rows, two locks, two quota counters).
+        # Skip: the key is already in rotation; the env var is its
+        # backup copy if the Supabase row is ever lost.
+        if existing is None and _row_with_same_value(
+            store, provider, value, encryption_key
+        ):
+            log.info(
+                "env key %s already in rotation from a dashboard row; "
+                "skipping seed (env var is a backup copy)",
+                deployment,
+            )
+            continue
         row = {
             "provider": provider,
             "label": label,
@@ -96,4 +113,20 @@ def seed_env_keys(store: Store, encryption_key: bytes) -> int:
         changed += 1
         log.info("seeded env key %s (provider %s)", deployment, provider)
     return changed
+
+
+def _row_with_same_value(
+    store: Store, provider: str, value: str, encryption_key: bytes
+) -> bool:
+    """True when a row for this provider already holds this EXACT
+    plaintext key (decrypt-compare, not last4 — two different keys
+    can share a last4). Rows that cannot be decrypted are treated
+    as different, so a corrupt row never blocks a seed."""
+    for row in store.list_keys(provider=provider, active_only=False):
+        try:
+            if crypto.decrypt_key(row["encrypted_key"], encryption_key) == value:
+                return True
+        except Exception:  # noqa: BLE001 — undecryptable row != this key
+            continue
+    return False
 

@@ -231,6 +231,16 @@ Verified in code (`server/router.py`, `server/admin_api.py`,
 - **Note (2026-11-28, owner's call): the Gemini key itself is
   deprioritised for now** ("Gemini ki key chhodo"). The `GEMINI_*`
   slots exist for when/if he wants them; nothing requires them.
+- **Render mirror (2026-11-28, owner's call): keys added in the
+  dashboard are ALSO saved to Render env vars automatically**
+  (`server/render_sync.py`). Slots are the same `*_1/2/3` names as
+  the env seed; a slot holding the same value is reused, else the
+  next free slot, never an overwrite when all 3 are full. The
+  mirror is GET-merge-full-PUT only (a partial PUT once wiped the
+  master key) and best-effort — a failed mirror never fails the
+  dashboard add, and the panel shows the warning. One-time setup:
+  `RENDER_API_KEY` on `lite-llm-gateway`. See ARCHITECTURE.md §2
+  ("Dashboard → Render env-var mirror") and README §3.
 
 ## 6. Sources
 

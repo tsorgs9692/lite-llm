@@ -74,15 +74,19 @@ memory does not survive either.
 │  MemoryStore (dev + tests). bytea as \x... hex at the boundary. │
 │  supabase_client.py — stdlib-urllib PostgREST + GoTrue client.  │
 │  upstream.py — direct provider calls: chat, stream, errors.    │
-│                                                              │
+│  render_sync.py — dashboard -> Render env-var mirror (stdlib   │
+│  urllib): slot allocation + GET-merge-full-PUT, best-effort.    │
 ├─────────────────────────────────────────────────────────────────┤
 │  supervisor.py — production entrypoint: binds $PORT, seeds env │
 │  keys, serves the gateway until SIGTERM/SIGINT.                 │
 │  gateway_dev.py — dev entrypoint (gateway only, MemoryStore).   │
 │  seed.py — env-key seeding (idempotent; up to 3 keys per        │
 │  provider: OPENROUTER_API_KEY_1/2/3, NVIDIA_API_KEY[_2/_3],     │
-│  GEMINI_API_KEY[_2/_3]).                                        │
-│  config.py — env config, fail-fast validation.                  │
+│  GEMINI_API_KEY[_2/_3]). Skips an env key whose exact value     │
+│  already has a dashboard row (mirror restart — see §2).         │
+│  config.py — env config, fail-fast validation. RENDER_API_KEY   │
+│  (optional) enables the Render mirror; RENDER_SERVICE_ID        │
+│  defaults to the lite-llm-gateway service.                     │
 └─────────────────────────────────────────────────────────────────┘
          Supabase (Postgres + Auth) — the only state store
          provider_keys · model_locks · usage_history ·
@@ -179,6 +183,63 @@ tests substitute fakes for both (`server/tests/fakes.py`).
    registration step exists: the router resolves store rows at
    request time, so the key joins the rotation immediately.
    Responses carry key_last4, never the key.
+4. After a successful add/delete, the handler mirrors the change
+   into Render env vars (server/render_sync.py — see "Dashboard →
+   Render env-var mirror" below) and attaches a `render_sync`
+   object to the response. The mirror is best-effort and never
+   fails the request: the Supabase add/delete already succeeded.
+
+### Dashboard → Render env-var mirror (2026-11-28)
+
+The owner asked: keys added in the dashboard must ALSO be saved to
+Render env vars automatically, so he never adds keys in Render
+directly again. `server/render_sync.py` does it; Supabase stays
+the source of truth.
+
+* **Slots.** `OPENROUTER_API_KEY_1/2/3`, `NVIDIA_API_KEY[_2/_3]`,
+  `GEMINI_API_KEY[_2/_3]`, `XAI_API_KEY` (single slot). The legacy
+  unnumbered NVIDIA/Gemini vars are slot 1. Custom providers have
+  no slot (seed.py never seeds them) — their sync reports
+  "skipped" and they stay Supabase-only.
+* **Allocation.** A slot already holding the SAME value is reused
+  (never duplicated); otherwise the next free numbered slot; if
+  all slots are full the sync reports `slots_full` and nothing is
+  overwritten.
+* **GET-merge-full-PUT.** Render's PUT replaces the WHOLE env list
+  — a partial PUT once wiped LITELLM_MASTER_KEY. The module only
+  ever PUTs a list built by GET-then-merge (read current list,
+  change one entry, send the full list back). There is exactly one
+  PUT call site (`put_env`); tests pin that it always receives
+  the merged full list.
+* **Best-effort.** If the Render API call fails (no token, network,
+  API error), the dashboard add still succeeds — the key works
+  immediately from Supabase — and the response carries
+  `render_sync: {status: "failed", message: ...}` so the panel
+  shows a clear warning. `GET /api/admin/health` and `/overview`
+  also carry `render_sync: {enabled, service_id}`; the panel
+  renders a persistent note in the Keys section, and the public
+  `GET /api/admin/config` carries `render_sync_enabled` (boolean,
+  no secret).
+* **Delete mirrors in reverse.** The env var is removed ONLY when
+  its value matches the deleted key exactly; a var whose value
+  differs is never touched.
+* **Token.** `RENDER_API_KEY` env var on lite-llm-gateway (the
+  owner's existing Render API key, added once in the Render
+  dashboard). Without it the mirror is disabled and the panel says
+  so. The token value is never logged and never appears in any
+  returned message — error messages carry only method, path and
+  HTTP status.
+* **Restart interplay.** Setting an env var triggers a Render
+  redeploy, and the restart re-runs seed.py. To stop the seed from
+  creating a SECOND row for the same key (dashboard row + env row
+  = the same key rotated twice), seed.py skips an env key whose
+  exact plaintext value already has a row (decrypt-compare, not
+  last4). The env var then acts as that key's backup copy.
+* **Redeploy cost.** Every mirrored add/delete restarts the
+  gateway (~30–60 s cold start on the free tier). The panel says
+  so in the sync note and in each sync message. This is a Render
+  behaviour; no code can avoid it short of batching changes,
+  which would break the "mirror immediately" requirement.
 ```
 
 **Admin-panel latency (2026-11-28 fix).** Every admin endpoint
@@ -328,7 +389,7 @@ caught and the original body is dispatched untouched (fail-open).
 
 ## 8. Verification (how this was checked)
 
-- `python3 -m unittest discover -s server/tests -t .` — 95 tests,
+- `python3 -m unittest discover -s server/tests -t .` — 122 tests,
   fakes only (no network, no Supabase, no live provider). They pin:
   fill-first drain, 429 → lock → fallback to key 2, empty-200
   (JSON + streaming) failover, request-scoped 400 with no lock,
@@ -344,7 +405,18 @@ caught and the original body is dispatched untouched (fail-open).
   returns it; missing-table → 503 with the migration-003 hint;
   HTTP-level auth on /v1/models) and the extra env seed slots
   (NVIDIA_API_KEY_2, GEMINI_API_KEY_2 → own deployments,
-  priorities 2 within their provider).
+  priorities 2 within their provider). Plus the Render env-var
+  mirror (28 tests): slot allocation (reuse same value, next free
+  slot, all-full never overwrites, legacy unnumbered = slot 1),
+  GET-merge-full-PUT (the PUT body always carries every
+  pre-existing var incl. LITELLM_MASTER_KEY — a partial PUT is
+  never sent), Render-down → add/delete still succeed with a
+  `render_sync: "failed"` field, delete removes only the
+  exact-value match, disabled/skipped states never call Render,
+  and no returned message ever contains a key value or the API
+  token. Plus the seed duplicate guard: an env key whose exact
+  value already has a dashboard row is skipped (same-last4-but-
+  different-value still seeds — the check is decrypt-compare).
 - End-to-end HTTP test (ephemeral, `/tmp/e2e_local.py`): real
   gateway server against a mock upstream over HTTPS — health,
   central-key valid/invalid, `/v1/models`, non-stream chat with

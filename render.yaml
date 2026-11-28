@@ -49,6 +49,17 @@ services:
       # Paid fallback, off by default — set only if Grok is funded and enabled.
       - key: XAI_API_KEY
         sync: false
+      # Dashboard -> Render env-var mirror (server/render_sync.py):
+      # the backend needs a Render API token to write env vars when
+      # a key is added in the admin panel. One-time owner step: set
+      # RENDER_API_KEY in the Render dashboard (Account Settings ->
+      # API Keys). Without it the mirror is disabled and the panel
+      # says so; keys still work from Supabase.
+      - key: RENDER_API_KEY
+        sync: false
+      # Service mirrored into (default: this service's id).
+      - key: RENDER_SERVICE_ID
+        value: "srv-dc5c23c9v7es73a0lgu0"
       # Custom provider (admin-added) — set only when one is configured.
       - key: CUSTOM_PROVIDER_BASE_URL
         sync: false

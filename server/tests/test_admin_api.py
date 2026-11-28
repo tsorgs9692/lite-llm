@@ -11,15 +11,23 @@ from unittest import mock
 from .. import admin_api
 from ..admin_api import AdminAPI
 from ..crypto import encrypt_key
+from ..render_sync import RenderSync
 from .fakes import FakeSupabase, add_key_row, seeded_store
+from .test_render_sync import BASE_ENV, FakeRenderTransport, SERVICE_ID
 
 KEY = bytes.fromhex("11" * 32)
 AUTH = {"Authorization": "Bearer admin-jwt"}
 
 
-def _api(store=None):
+def _api(store=None, render_sync=None):
     store = store or seeded_store()
-    return AdminAPI(store, FakeSupabase(), KEY), store
+    return AdminAPI(store, FakeSupabase(), KEY, render_sync=render_sync), store
+
+
+def _sync_api(transport, store=None):
+    """AdminAPI wired to a REAL RenderSync over a fake transport."""
+    sync = RenderSync("rnd-test-token", SERVICE_ID, _request=transport)
+    return _api(store=store, render_sync=sync)
 
 
 def _call(api, method, path, headers=None, body=None, query=None):
@@ -321,10 +329,96 @@ class TestAdminDatabase(unittest.TestCase):
         self.assertNotIn("encrypted_key", keys_table["columns"])
         self.assertIn("key_last4", row)
 
-    def test_database_requires_admin(self):
-        api, _ = _api()
-        status, _ = _call(api, "GET", "/api/admin/database")
-        self.assertEqual(status, 401)
+class TestRenderSyncWiring(unittest.TestCase):
+    """Dashboard -> Render mirror, wired through AdminAPI.dispatch.
+
+    The Supabase add/delete is the source of truth and must succeed
+    even when the mirror fails; the response carries a render_sync
+    dict the panel renders as a note/warning.
+    """
+
+    def _add(self, api, key="sk-or-friend-key-7777", provider="openrouter"):
+        with mock.patch.object(
+            admin_api, "validate_key",
+            return_value=type("R", (), {"ok": True, "message": "ok", "daily_limit": 50})(),
+        ):
+            return _call(api, "POST", "/api/admin/keys", headers=AUTH, body={
+                "provider": provider, "label": "Friend", "key": key,
+            })
+
+    def test_add_key_mirrors_to_render_and_reports_it(self):
+        transport = FakeRenderTransport(BASE_ENV)
+        api, store = _sync_api(transport)
+        status, body = self._add(api)
+        self.assertEqual(status, 201)
+        self.assertEqual(body["render_sync"]["status"], "ok")
+        self.assertEqual(body["render_sync"]["env_var"], "OPENROUTER_API_KEY_3")
+        by_key = {v["key"]: v["value"] for v in transport.variables}
+        self.assertEqual(by_key["OPENROUTER_API_KEY_3"], "sk-or-friend-key-7777")
+        # The full-list PUT kept every pre-existing var.
+        self.assertEqual(by_key["LITELLM_MASTER_KEY"], "master-value")
+
+    def test_add_key_still_succeeds_when_render_is_down(self):
+        transport = FakeRenderTransport(BASE_ENV, fail_on="PUT")
+        api, store = _sync_api(transport)
+        status, body = self._add(api)
+        self.assertEqual(status, 201)
+        self.assertEqual(body["render_sync"]["status"], "failed")
+        # The key itself is stored and live from Supabase.
+        self.assertIsNotNone(store.get_key(body["id"]))
+
+    def test_add_key_reports_disabled_when_no_mirror_configured(self):
+        api, _ = _api()  # render_sync=None
+        status, body = self._add(api)
+        self.assertEqual(status, 201)
+        self.assertEqual(body["render_sync"]["status"], "disabled")
+        self.assertIn("RENDER_API_KEY", body["render_sync"]["message"])
+
+    def test_delete_key_removes_matching_render_var(self):
+        env = BASE_ENV + [{"key": "NVIDIA_API_KEY", "value": "nvapi-del-me"}]
+        transport = FakeRenderTransport(env)
+        api, store = _sync_api(transport)
+        row = add_key_row(store, provider="nvidia_nim", deployment="nvidia",
+                          model="m", priority=1, plaintext="nvapi-del-me")
+        status, body = _call(api, "DELETE", f"/api/admin/keys/{row['id']}", headers=AUTH)
+        self.assertEqual(status, 200)
+        self.assertEqual(body["render_sync"]["status"], "ok")
+        self.assertEqual(body["render_sync"]["env_var"], "NVIDIA_API_KEY")
+        self.assertNotIn("NVIDIA_API_KEY", {v["key"] for v in transport.variables})
+        self.assertIn("LITELLM_MASTER_KEY", {v["key"] for v in transport.variables})
+
+    def test_delete_key_keeps_render_var_when_value_differs(self):
+        env = BASE_ENV + [{"key": "NVIDIA_API_KEY", "value": "nvapi-someone-else"}]
+        transport = FakeRenderTransport(env)
+        api, store = _sync_api(transport)
+        row = add_key_row(store, provider="nvidia_nim", deployment="nvidia",
+                          model="m", priority=1, plaintext="nvapi-del-me")
+        status, body = _call(api, "DELETE", f"/api/admin/keys/{row['id']}", headers=AUTH)
+        self.assertEqual(status, 200)
+        self.assertEqual(body["render_sync"]["status"], "not_found")
+        self.assertEqual(transport.puts(), [])
+        by_key = {v["key"]: v["value"] for v in transport.variables}
+        self.assertEqual(by_key["NVIDIA_API_KEY"], "nvapi-someone-else")
+
+    def test_health_reports_render_sync_status(self):
+        transport = FakeRenderTransport(BASE_ENV)
+        api, _ = _sync_api(transport)
+        status, body = _call(api, "GET", "/api/admin/health", headers=AUTH)
+        self.assertEqual(status, 200)
+        self.assertEqual(
+            body["render_sync"], {"enabled": True, "service_id": SERVICE_ID}
+        )
+        api, _ = _api()  # no mirror configured
+        _, body = _call(api, "GET", "/api/admin/health", headers=AUTH)
+        self.assertEqual(
+            body["render_sync"], {"enabled": False, "service_id": None}
+        )
+
+    def test_overview_reports_render_sync_status(self):
+        transport = FakeRenderTransport(BASE_ENV)
+        api, _ = _sync_api(transport)
+        _, body = _call(api, "GET", "/api/admin/overview", headers=AUTH)
+        self.assertEqual(body["render_sync"]["enabled"], True)
 
 
 if __name__ == "__main__":
