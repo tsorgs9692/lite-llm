@@ -8,13 +8,23 @@
 //      provider, status, last-4, daily limit vs used), loaded live
 //      from GET /api/admin/overview.
 //   3. AUTOMATIC FETCH. Data loads itself right after login and
-//      refreshes every 10 s. No manual refresh button is the primary
-//      path. A loading state shows while fetching; an error banner
-//      shows if the backend is unreachable.
+//      refreshes every 10 s (skipped while the tab is hidden). No manual
+//      refresh button is the primary path. A loading state shows while
+//      fetching; an error banner shows if the backend is unreachable.
+//      PER-CLICK SPEED: each section shows its CACHED data instantly
+//      on click (stale-while-revalidate) and refreshes in the
+//      background — "refreshing…" in the topbar while it does. The
+//      first request after 15 min idle still takes ~30-60 s: the
+//      gateway sleeps on Render free, and no frontend trick can fix
+//      that. Once warm, clicks are instant.
 //   4. ADD KEY. A dedicated form (Keys page) adds an upstream key
 //      through POST /api/admin/keys. After it saves, the key appears
 //      in the list and the count automatically on the next refresh.
 //      A full key value is NEVER displayed back — only last-4.
+//      One provider can have several keys (each its own row, tried
+//      in priority order). Central API keys are created in the same
+//      section (POST /api/admin/central-keys) — the full value is
+//      shown EXACTLY ONCE, in a warning box, and never again.
 //
 // Auth: Supabase Auth via the GoTrue REST API directly (no JS SDK).
 //   POST {supabaseUrl}/auth/v1/token?grant_type=password
@@ -40,6 +50,17 @@
   var countdownTimer = null;
   var dbCache = null; // last GET /api/admin/database payload
   var settingsCache = {};
+  // Stale-while-revalidate: each section's last payload, rendered
+  // instantly on click while fresh data loads in the background.
+  var sectionCache = { providers: null, usage: null, settings: null };
+  var centralKeysCache = null;
+  var refreshing = 0; // outstanding background refreshes
+  function setRefreshing(on) {
+    refreshing += on ? 1 : -1;
+    if (refreshing < 0) refreshing = 0;
+    var el = $("refresh-note");
+    if (el) el.textContent = refreshing > 0 ? "refreshing…" : "";
+  }
 
   var ROUTES = {
     overview: "Overview",
@@ -114,6 +135,7 @@
     if (route === "database") loadDatabase();
     if (route === "settings") loadSettings();
     if (route === "providers") loadProviders();
+    if (route === "keys") loadCentralKeys();
     if (route === "central") renderCentral();
   }
 
@@ -192,15 +214,21 @@
   });
 
   // --- auto-fetch: overview + health on every poll ---
+  // Parallel (was: health, then overview, sequential) and skipped
+  // while the tab is hidden — a background tab needs no fresh data.
   async function loadAll() {
+    if (document.hidden) return;
     try {
-      var health = await api("/api/admin/health");
+      var results = await Promise.all([
+        api("/api/admin/health"),
+        api("/api/admin/overview"),
+      ]);
+      var health = results[0];
       setPill($("pill-gateway"), "gateway: ok", "ok");
       setPill($("pill-supabase"), "supabase: " + (health.supabase ? "connected" : "down"),
               health.supabase ? "ok" : "bad");
-      var overview = await api("/api/admin/overview");
       banner("");
-      renderOverview(overview);
+      renderOverview(results[1]);
     } catch (err) {
       setPill($("pill-gateway"), "gateway: unreachable", "bad");
       setPill($("pill-supabase"), "supabase: unknown", "mut");
@@ -227,31 +255,55 @@
     renderCombos(overview.combos || []);
   }
 
+  // Keys grouped by provider, so several keys on one provider are
+  // obvious (each its own row, tried in priority order within the
+  // provider). The group header rows carry no buttons, so the
+  // delegated row actions below still read provider/label from
+  // children[1]/children[2] of a data row.
+  function groupByProvider(keys) {
+    var groups = {};
+    var order = [];
+    keys.forEach(function (k) {
+      if (!groups[k.provider]) { groups[k.provider] = []; order.push(k.provider); }
+      groups[k.provider].push(k);
+    });
+    return order.map(function (p) { return { provider: p, keys: groups[p] }; });
+  }
+
   function renderQuota(keys) {
-    $("quota-list").innerHTML = keys.map(function (k) {
-      var pct = k.daily_limit ? Math.min(100, Math.round(100 * k.daily_used / k.daily_limit)) : 0;
-      var hot = pct >= 90 ? " hot" : "";
-      return '<div class="card"><b>' + esc(k.label) + '</b> <span class="muted">(' +
-        esc(k.provider) + " · " + esc(k.litellm_deployment || "") + ")</span><br>" +
-        (k.daily_used || 0) + "/" + (k.daily_limit || "?") + " today" +
-        '<div class="bar' + hot + '"><div style="width:' + pct + '%"></div></div></div>';
+    $("quota-list").innerHTML = groupByProvider(keys).map(function (g) {
+      return "<h3>" + esc(g.provider) + " — " + g.keys.length + " key" +
+        (g.keys.length === 1 ? "" : "s") + "</h3>" + g.keys.map(function (k) {
+        var pct = k.daily_limit ? Math.min(100, Math.round(100 * k.daily_used / k.daily_limit)) : 0;
+        var hot = pct >= 90 ? " hot" : "";
+        return '<div class="card"><b>' + esc(k.label) + '</b> <span class="muted">(' +
+          esc(k.provider) + " · " + esc(k.litellm_deployment || "") + ")</span><br>" +
+          (k.daily_used || 0) + "/" + (k.daily_limit || "?") + " today" +
+          '<div class="bar' + hot + '"><div style="width:' + pct + '%"></div></div></div>';
+      }).join("");
     }).join("") || '<p class="muted">No keys yet.</p>';
     // Full keys table (Keys page) shares the same data.
-    $("keys-body").innerHTML = keys.map(function (k) {
-      var used = k.daily_limit ? (k.daily_used + "/" + k.daily_limit) : (k.daily_used + "/?");
-      var pct = k.daily_limit ? Math.min(100, Math.round(100 * k.daily_used / k.daily_limit)) : 0;
-      return "<tr><td class=\"mono\">" + esc(k.litellm_deployment || k.id) + "</td>" +
-        "<td>" + esc(k.provider) + "</td><td>" + esc(k.label) + "</td>" +
-        "<td>…" + esc(k.key_last4 || "") + "</td>" +
-        '<td><span class="badge ' + esc(k.status) + '">' + esc(k.status) + "</span></td>" +
-        "<td>" + used + '<div class="bar"><div style="width:' + pct + '%"></div></div></td>' +
-        "<td class=\"mono\">" + esc(k.model || "") + "</td>" +
-        '<td><button class="small" data-test="' + esc(k.id) + '">Test</button> ' +
-        '<button class="small" data-toggle="' + esc(k.id) + '" data-active="' + (k.is_active ? "1" : "0") + '">' +
-        (k.is_active ? "Disable" : "Enable") + "</button> " +
-        '<button class="small" data-rotate="' + esc(k.id) + '">Rotate</button> ' +
-        '<button class="small danger" data-delete="' + esc(k.id) + '">Delete</button></td></tr>';
-    }).join("") || '<tr><td colspan="8" class="muted">No keys yet.</td></tr>';
+    var rows = [];
+    groupByProvider(keys).forEach(function (g) {
+      rows.push('<tr><td colspan="8"><b>' + esc(g.provider) + "</b> — " + g.keys.length +
+        " key" + (g.keys.length === 1 ? "" : "s") + "</td></tr>");
+      g.keys.forEach(function (k) {
+        var used = k.daily_limit ? (k.daily_used + "/" + k.daily_limit) : (k.daily_used + "/?");
+        var pct = k.daily_limit ? Math.min(100, Math.round(100 * k.daily_used / k.daily_limit)) : 0;
+        rows.push("<tr><td class=\"mono\">" + esc(k.litellm_deployment || k.id) + "</td>" +
+          "<td>" + esc(k.provider) + "</td><td>" + esc(k.label) + "</td>" +
+          "<td>…" + esc(k.key_last4 || "") + "</td>" +
+          '<td><span class="badge ' + esc(k.status) + '">' + esc(k.status) + "</span></td>" +
+          "<td>" + used + '<div class="bar"><div style="width:' + pct + '%"></div></div></td>' +
+          "<td class=\"mono\">" + esc(k.model || "") + "</td>" +
+          '<td><button class="small" data-test="' + esc(k.id) + '">Test</button> ' +
+          '<button class="small" data-toggle="' + esc(k.id) + '" data-active="' + (k.is_active ? "1" : "0") + '">' +
+          (k.is_active ? "Disable" : "Enable") + "</button> " +
+          '<button class="small" data-rotate="' + esc(k.id) + '">Rotate</button> ' +
+          '<button class="small danger" data-delete="' + esc(k.id) + '">Delete</button></td></tr>');
+      });
+    });
+    $("keys-body").innerHTML = rows.join("") || '<tr><td colspan="8" class="muted">No keys yet.</td></tr>';
   }
 
   function renderCombos(combos) {
@@ -355,29 +407,116 @@
     } catch (err) { alert("Add provider failed: " + err.message); }
   });
 
-  // --- Providers & Fallback ---
-  async function loadProviders() {
+  // --- Central API keys (dashboard-generated client keys) ---
+  // The full key is shown EXACTLY ONCE, in the warning box below.
+  // It is never stored in the browser (not even localStorage) and
+  // never appears in the list — only name, …last4, dates, uses.
+  async function loadCentralKeys() {
+    if (centralKeysCache) renderCentralKeys(centralKeysCache);
+    setRefreshing(true);
     try {
-      var data = await api("/api/admin/providers");
-      var locks = await api("/api/admin/locks");
-      $("providers-grid").innerHTML = (data.providers || []).map(function (p) {
-        return '<div class="card"><h3>' + esc(p.display_name || p.id) +
-          ' <span class="badge ' + esc(p.category || "") + '">' + esc(p.category || "") + "</span></h3>" +
-          "<p class=\"mono\">" + esc(p.default_model || "") + "</p>" +
-          "<p>Daily limit: <b>" + (p.daily_limit == null ? "none" : esc(p.daily_limit)) + "</b>" +
-          (p.reset_clock ? " · resets " + esc(p.reset_clock) : "") + "<br>" +
-          "Base URL: <span class=\"mono\">" + esc(p.base_url || "per-key") + "</span><br>" +
-          "Status: " + (p.is_active ? "active" : "inactive") + "</p></div>";
-      }).join("") || '<p class="muted">No providers yet.</p>';
-      $("locks-body").innerHTML = (locks.locks || []).map(function (l) {
-        return "<tr><td class=\"mono\">" + esc(l.provider) + "/" + esc(l.model) + "</td>" +
-          "<td class=\"mono\">" + esc((l.provider_key_id || "").slice(0, 8)) + "</td>" +
-          "<td>" + esc((l.locked_until || "").replace("T", " ").slice(0, 19)) + "</td>" +
-          "<td>" + esc(l.backoff_level) + "</td><td>" + esc(l.reason || "") + "</td></tr>";
-      }).join("") || '<tr><td colspan="5" class="muted">No active locks — all models healthy.</td></tr>';
+      var data = await api("/api/admin/central-keys");
+      centralKeysCache = data.central_keys || [];
+      renderCentralKeys(centralKeysCache);
+      $("central-keys-error").textContent = "";
     } catch (err) {
-      $("providers-grid").innerHTML = '<p class="error">Could not load providers: ' + esc(err.message) + "</p>";
-    }
+      if (!centralKeysCache) {
+        $("central-keys-body").innerHTML = '<tr><td colspan="7" class="muted">Could not load central keys.</td></tr>';
+      }
+      $("central-keys-error").textContent = err.message;
+    } finally { setRefreshing(false); }
+  }
+
+  function renderCentralKeys(list) {
+    $("central-keys-body").innerHTML = list.map(function (k) {
+      var badge = k.status === "active" ? "active" : (k.status === "revoked" ? "disabled" : "invalid");
+      return "<tr><td>" + esc(k.name) + "</td>" +
+        "<td class=\"mono\">sk-gw-…" + esc(k.key_last4 || "") + "</td>" +
+        "<td>" + esc((k.created_at || "").replace("T", " ").slice(0, 19)) + "</td>" +
+        "<td>" + (k.last_used_at ? esc(k.last_used_at.replace("T", " ").slice(0, 19)) : "never") + "</td>" +
+        "<td class=\"num\">" + (k.use_count || 0) + "</td>" +
+        '<td><span class="badge ' + badge + '">' + esc(k.status) + "</span></td>" +
+        '<td><button class="small danger" data-central-revoke="' + esc(k.id) + '"' +
+        (k.status === "revoked" ? " disabled" : "") + ">Revoke</button></td></tr>";
+    }).join("") || '<tr><td colspan="7" class="muted">No central keys yet — create one above.</td></tr>';
+  }
+
+  $("central-create-form").addEventListener("submit", async function (e) {
+    e.preventDefault();
+    $("central-form-error").textContent = "";
+    var btn = e.target.querySelector("button[type=submit]");
+    btn.disabled = true;
+    try {
+      var res = await api("/api/admin/central-keys", {
+        method: "POST",
+        body: JSON.stringify({ name: $("central-name").value.trim() }),
+      });
+      $("central-name").value = "";
+      // Show once: the only place the full value ever appears.
+      $("central-once-key").textContent = res.key;
+      show($("central-once"), true);
+      centralKeysCache = null;
+      loadCentralKeys();
+      banner("Central key created — copy it now, it will never be shown again.", "info");
+    } catch (err) { $("central-form-error").textContent = err.message; }
+    finally { btn.disabled = false; }
+  });
+
+  $("central-once-copy").addEventListener("click", function () {
+    copyText($("central-once-key").textContent, this);
+  });
+
+  $("central-keys-body").addEventListener("click", async function (e) {
+    var btn = e.target.closest("button[data-central-revoke]");
+    if (!btn) return;
+    if (!confirm("Revoke this central key? Clients using it stop working immediately. This cannot be undone.")) return;
+    btn.disabled = true;
+    try {
+      await api("/api/admin/central-keys/" + encodeURIComponent(btn.getAttribute("data-central-revoke")) + "/revoke",
+                { method: "POST", body: "{}" });
+      centralKeysCache = null;
+      loadCentralKeys();
+    } catch (err) { alert("Revoke failed: " + err.message); }
+    finally { btn.disabled = false; }
+  });
+
+  // --- Providers & Fallback ---
+  // Stale-while-revalidate: cached data renders instantly on click;
+  // the two calls run in parallel (was: providers, then locks).
+  async function loadProviders() {
+    if (sectionCache.providers) renderProviders(sectionCache.providers);
+    setRefreshing(true);
+    try {
+      var results = await Promise.all([
+        api("/api/admin/providers"),
+        api("/api/admin/locks"),
+      ]);
+      var data = { providers: results[0].providers || [], locks: results[1].locks || [] };
+      sectionCache.providers = data;
+      renderProviders(data);
+    } catch (err) {
+      if (!sectionCache.providers) {
+        $("providers-grid").innerHTML = '<p class="error">Could not load providers: ' + esc(err.message) + "</p>";
+      }
+    } finally { setRefreshing(false); }
+  }
+
+  function renderProviders(data) {
+    $("providers-grid").innerHTML = (data.providers || []).map(function (p) {
+      return '<div class="card"><h3>' + esc(p.display_name || p.id) +
+        ' <span class="badge ' + esc(p.category || "") + '">' + esc(p.category || "") + "</span></h3>" +
+        "<p class=\"mono\">" + esc(p.default_model || "") + "</p>" +
+        "<p>Daily limit: <b>" + (p.daily_limit == null ? "none" : esc(p.daily_limit)) + "</b>" +
+        (p.reset_clock ? " · resets " + esc(p.reset_clock) : "") + "<br>" +
+        "Base URL: <span class=\"mono\">" + esc(p.base_url || "per-key") + "</span><br>" +
+        "Status: " + (p.is_active ? "active" : "inactive") + "</p></div>";
+    }).join("") || '<p class="muted">No providers yet.</p>';
+    $("locks-body").innerHTML = (data.locks || []).map(function (l) {
+      return "<tr><td class=\"mono\">" + esc(l.provider) + "/" + esc(l.model) + "</td>" +
+        "<td class=\"mono\">" + esc((l.provider_key_id || "").slice(0, 8)) + "</td>" +
+        "<td>" + esc((l.locked_until || "").replace("T", " ").slice(0, 19)) + "</td>" +
+        "<td>" + esc(l.backoff_level) + "</td><td>" + esc(l.reason || "") + "</td></tr>";
+    }).join("") || '<tr><td colspan="5" class="muted">No active locks — all models healthy.</td></tr>';
   }
 
   $("clear-locks-btn").addEventListener("click", async function () {
@@ -389,32 +528,52 @@
   });
 
   // --- Usage ---
+  // Stale-while-revalidate on the usage numbers; recent requests come
+  // from the Database cache when present and are filled in from a
+  // BACKGROUND database load otherwise — the usage tiles no longer
+  // wait on the (heaviest) database call.
   async function loadUsage() {
     var period = $("usage-period").value;
+    var cached = sectionCache.usage;
+    if (cached && cached.period === period) renderUsage(cached.data);
+    fillRecentFromCache();
+    setRefreshing(true);
     try {
       var data = await api("/api/admin/usage?period=" + encodeURIComponent(period));
-      var t = data.totals || {};
-      $("us-requests").textContent = t.requests ?? "–";
-      $("us-tokens-in").textContent = t.tokens_in ?? "–";
-      $("us-tokens-out").textContent = t.tokens_out ?? "–";
-      $("us-cost").textContent = "$" + Number(t.cost_usd || 0).toFixed(4);
-      $("usage-by-provider").innerHTML = Object.keys(data.by_provider || {}).map(function (k) {
-        var v = data.by_provider[k];
-        return "<tr><td>" + esc(k) + "</td><td class=\"num\">" + v.requests + "</td><td class=\"num\">" +
-          v.tokens_in + "</td><td class=\"num\">" + v.tokens_out + "</td></tr>";
-      }).join("") || '<tr><td colspan="4" class="muted">No usage in this period.</td></tr>';
-      $("usage-by-model").innerHTML = Object.keys(data.by_model || {}).map(function (k) {
-        var v = data.by_model[k];
-        return "<tr><td class=\"mono\">" + esc(k) + "</td><td class=\"num\">" + v.requests + "</td><td class=\"num\">" +
-          v.tokens_in + "</td><td class=\"num\">" + v.tokens_out + "</td></tr>";
-      }).join("") || '<tr><td colspan="4" class="muted">No usage in this period.</td></tr>';
-      // Recent requests come from the Database view's usage_history rows.
-      var db = dbCache || await loadDatabase(true);
-      var hist = db ? (db.tables || []).find(function (x) { return x.name === "usage_history"; }) : null;
-      renderRecentRows($("usage-recent"), hist ? hist.rows : [], 6);
+      sectionCache.usage = { period: period, data: data };
+      renderUsage(data);
+      if (dbCache) {
+        fillRecentFromCache();
+      } else {
+        loadDatabase(true).then(function () { fillRecentFromCache(); });
+      }
     } catch (err) {
       banner("Could not load usage: " + err.message, "error");
-    }
+    } finally { setRefreshing(false); }
+  }
+
+  function fillRecentFromCache() {
+    if (!dbCache) return;
+    var hist = (dbCache.tables || []).find(function (x) { return x.name === "usage_history"; });
+    renderRecentRows($("usage-recent"), hist ? hist.rows : [], 6);
+  }
+
+  function renderUsage(data) {
+    var t = data.totals || {};
+    $("us-requests").textContent = t.requests ?? "–";
+    $("us-tokens-in").textContent = t.tokens_in ?? "–";
+    $("us-tokens-out").textContent = t.tokens_out ?? "–";
+    $("us-cost").textContent = "$" + Number(t.cost_usd || 0).toFixed(4);
+    $("usage-by-provider").innerHTML = Object.keys(data.by_provider || {}).map(function (k) {
+      var v = data.by_provider[k];
+      return "<tr><td>" + esc(k) + "</td><td class=\"num\">" + v.requests + "</td><td class=\"num\">" +
+        v.tokens_in + "</td><td class=\"num\">" + v.tokens_out + "</td></tr>";
+    }).join("") || '<tr><td colspan="4" class="muted">No usage in this period.</td></tr>';
+    $("usage-by-model").innerHTML = Object.keys(data.by_model || {}).map(function (k) {
+      var v = data.by_model[k];
+      return "<tr><td class=\"mono\">" + esc(k) + "</td><td class=\"num\">" + v.requests + "</td><td class=\"num\">" +
+        v.tokens_in + "</td><td class=\"num\">" + v.tokens_out + "</td></tr>";
+    }).join("") || '<tr><td colspan="4" class="muted">No usage in this period.</td></tr>';
   }
 
   $("usage-period").addEventListener("change", loadUsage);
@@ -445,22 +604,32 @@
   }
 
   // --- Database (read-only) ---
+  // Stale-while-revalidate: the cached table list renders instantly
+  // on click; fresh data loads in the background. The server now
+  // answers this endpoint in one parallel wave (was 16 sequential
+  // round-trips), so even a cold click is fast.
   async function loadDatabase(silent) {
+    if (dbCache) renderDatabase(dbCache, silent);
+    setRefreshing(true);
     try {
       var data = await api("/api/admin/database");
       dbCache = data;
-      $("db-tables").innerHTML = (data.tables || []).map(function (t) {
-        return '<div class="card"><h3 class="mono">' + esc(t.name) + "</h3>" +
-          "<p><b>" + t.count + "</b> row" + (t.count === 1 ? "" : "s") + "</p>" +
-          '<p class="muted">' + esc(t.description || "") + "</p>" +
-          '<button class="small" data-db-table="' + esc(t.name) + '">Browse rows</button></div>';
-      }).join("");
-      if (!silent) show($("db-detail"), false);
+      renderDatabase(data, silent);
       return data;
     } catch (err) {
-      if (!silent) $("db-tables").innerHTML = '<p class="error">Could not load tables: ' + esc(err.message) + "</p>";
-      return null;
-    }
+      if (!silent && !dbCache) $("db-tables").innerHTML = '<p class="error">Could not load tables: ' + esc(err.message) + "</p>";
+      return dbCache;
+    } finally { setRefreshing(false); }
+  }
+
+  function renderDatabase(data, silent) {
+    $("db-tables").innerHTML = (data.tables || []).map(function (t) {
+      return '<div class="card"><h3 class="mono">' + esc(t.name) + "</h3>" +
+        "<p><b>" + t.count + "</b> row" + (t.count === 1 ? "" : "s") + "</p>" +
+        '<p class="muted">' + esc(t.description || "") + "</p>" +
+        '<button class="small" data-db-table="' + esc(t.name) + '">Browse rows</button></div>';
+    }).join("");
+    if (!silent) show($("db-detail"), false);
   }
 
   $("db-tables").addEventListener("click", function (e) {
@@ -489,27 +658,37 @@
   }
 
   // --- Settings ---
+  // Stale-while-revalidate: cached settings render instantly on click.
   async function loadSettings() {
+    if (sectionCache.settings) renderSettings(sectionCache.settings);
+    setRefreshing(true);
     try {
       var data = await api("/api/admin/settings");
       var s = data.settings || {};
       settingsCache = s;
-      var paid = s.paid_fallback_enabled || {};
-      $("paid-fallback-toggle").checked = !!paid.grok;
-      var budget = s.central_key_daily_budget || {};
-      $("budget-input").value = budget.requests_per_day || 500;
-      var rows = [
-        ["Fallback strategy", JSON.stringify(s.fallback_strategy || {})],
-        ["Paid fallback (Grok)", paid.grok ? "enabled" : "disabled"],
-        ["Central-key daily budget", (budget.requests_per_day || 500) + " requests/day"],
-        ["OpenRouter reset", "00:00 UTC = 05:30 IST (computed, not polled)"],
-      ];
-      $("settings-table").innerHTML = rows.map(function (r) {
-        return "<tr><td>" + esc(r[0]) + "</td><td class=\"mono\">" + esc(r[1]) + "</td></tr>";
-      }).join("");
+      sectionCache.settings = s;
+      renderSettings(s);
     } catch (err) {
-      $("settings-table").innerHTML = '<tr><td colspan="2" class="error">Could not load settings: ' + esc(err.message) + "</td></tr>";
-    }
+      if (!sectionCache.settings) {
+        $("settings-table").innerHTML = '<tr><td colspan="2" class="error">Could not load settings: ' + esc(err.message) + "</td></tr>";
+      }
+    } finally { setRefreshing(false); }
+  }
+
+  function renderSettings(s) {
+    var paid = s.paid_fallback_enabled || {};
+    $("paid-fallback-toggle").checked = !!paid.grok;
+    var budget = s.central_key_daily_budget || {};
+    $("budget-input").value = budget.requests_per_day || 500;
+    var rows = [
+      ["Fallback strategy", JSON.stringify(s.fallback_strategy || {})],
+      ["Paid fallback (Grok)", paid.grok ? "enabled" : "disabled"],
+      ["Central-key daily budget", (budget.requests_per_day || 500) + " requests/day"],
+      ["OpenRouter reset", "00:00 UTC = 05:30 IST (computed, not polled)"],
+    ];
+    $("settings-table").innerHTML = rows.map(function (r) {
+      return "<tr><td>" + esc(r[0]) + "</td><td class=\"mono\">" + esc(r[1]) + "</td></tr>";
+    }).join("");
   }
 
   $("paid-fallback-toggle").addEventListener("change", async function (e) {

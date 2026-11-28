@@ -53,3 +53,14 @@ def decrypt_key(blob: bytes, key: bytes) -> str:
 def key_last4(plaintext: str) -> str:
     """Last 4 characters of a key, for display only. Never log more."""
     return plaintext[-4:] if len(plaintext) >= 4 else plaintext
+
+
+def sha256_hex(plaintext: str) -> str:
+    """SHA-256 hex of a key, for storage/lookup of dashboard-generated
+    central keys. Plain SHA-256 is the right choice here — the keys
+    are 252-bit CSPRNG values, so there is nothing to guess and a slow
+    hash (bcrypt/Argon2) would only burn CPU on every request and
+    make indexed lookup impossible. See docs/api-keys-design.md."""
+    import hashlib
+
+    return hashlib.sha256(plaintext.encode("utf-8")).hexdigest()

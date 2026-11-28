@@ -32,9 +32,12 @@ memory does not survive either.
 > The minimal proxy measures ~32 MB RSS. What was lost with it:
 > LiteLLM's `/ui`, virtual keys/budgets/spend UI, 100+ provider
 > normalisation, Prometheus/callbacks and the MCP gateway — none
-> needed for a single private user. The central key is now the
+> needed for a single private user. The central key is the
 > `LITELLM_MASTER_KEY` env value (name kept so the Render env
-> contract does not change), compared locally.
+> contract does not change), compared locally — plus dashboard-
+> generated central keys from the `central_keys` table (migration
+> 003, 2026-11-28; see docs/api-keys-design.md for the provider
+> research behind the format and the SHA-256 storage decision).
 
 ## 1. Layers
 
@@ -49,7 +52,10 @@ memory does not survive either.
 │    Auth: GoTrue JWT verify + admins table. Plaintext keys are   │
 │    never returned (key_last4 only). New read-only routes:       │
 │    GET /providers, /locks, /database (row counts + recent rows, │
-│    encrypted_key stripped).                                     │
+│    encrypted_key stripped). Central keys: POST/GET              │
+│    /central-keys, POST /central-keys/{id}/revoke — the full key │
+│    is returned exactly once, at creation; only its SHA-256      │
+│    hash + last4 are stored (migration 003).                     │
 ├───────────────────────────┬─────────────────────────────────────┤
 │  router.py — fallback     │  providers.py — provider registry │
 │  engine (two nested loops)│  (data, not branches): base_url,  │
@@ -73,8 +79,9 @@ memory does not survive either.
 │  supervisor.py — production entrypoint: binds $PORT, seeds env │
 │  keys, serves the gateway until SIGTERM/SIGINT.                 │
 │  gateway_dev.py — dev entrypoint (gateway only, MemoryStore).   │
-│  seed.py — env-key seeding (idempotent).                        │
-│  seed.py — env-key seeding + deployment sync (idempotent).      │
+│  seed.py — env-key seeding (idempotent; up to 3 keys per        │
+│  provider: OPENROUTER_API_KEY_1/2/3, NVIDIA_API_KEY[_2/_3],     │
+│  GEMINI_API_KEY[_2/_3]).                                        │
 │  config.py — env config, fail-fast validation.                  │
 └─────────────────────────────────────────────────────────────────┘
          Supabase (Postgres + Auth) — the only state store
@@ -104,8 +111,12 @@ tests substitute fakes for both (`server/tests/fakes.py`).
 ```
 1. POST /v1/chat/completions, Authorization: Bearer <central-key>
 2. gateway.py validates the key locally: constant-time compare
-   against the `LITELLM_MASTER_KEY` env value (the central key).
-   No probe, no cache — the comparison costs nothing. 401 → 401,
+   against the `LITELLM_MASTER_KEY` env value (the central key),
+   OR a SHA-256 hash lookup in `central_keys` (migration 003) for
+   a dashboard-generated key — active and unexpired only, with a
+   best-effort last_used_at/use_count touch that never fails the
+   request. No probe, no cache — the comparison costs nothing and
+   revocation takes effect on the next request. 401 → 401,
    stop. The router is only ever called with a VALID client key,
    so a 401 during execution can never be confused with a bad
    central key.
@@ -169,6 +180,31 @@ tests substitute fakes for both (`server/tests/fakes.py`).
    request time, so the key joins the rotation immediately.
    Responses carry key_last4, never the key.
 ```
+
+**Admin-panel latency (2026-11-28 fix).** Every admin endpoint
+used to fan out over sequential Supabase round-trips (~50–150 ms
+each): `/database` did 16 sequential calls (~2.2 s simulated),
+`/overview` 12 (~1.4 s), and the panel's section loaders fetched
+sequentially too — so every sidebar click waited seconds on a warm
+gateway. Fixed on both sides:
+
+- Server: `admin_api._run_parallel` (ThreadPoolExecutor) — the
+  per-table work in `/database` and the per-key `daily_used` calls
+  plus the day-stats in `/overview`/`/keys` run in one wave;
+  `_require_admin` now costs one store call in the common path
+  (was two). Measured with a 120 ms simulated round-trip:
+  `/database` 2.16 s → 0.36 s, `/overview` 1.44 s → 0.36 s,
+  `/keys` 0.96 s → 0.37 s, everything else ≤ 0.24 s.
+- Panel: stale-while-revalidate — each section renders its cached
+  data instantly on click and refreshes in the background
+  ("refreshing…" in the topbar); section endpoints fetch in
+  parallel (`Promise.all`); Usage no longer blocks on the database
+  call (recent rows fill in from the cache/background); the 10 s
+  poll is skipped while the tab is hidden.
+- Honest limit: the first request after ~15 min idle still takes
+  ~30–60 s — the gateway sleeps on Render free. That is a free-tier
+  cold start, not a bug, and no frontend or server change can fix
+  it. Once warm, clicks are instant.
 
 ### Everything else
 
@@ -292,7 +328,7 @@ caught and the original body is dispatched untouched (fail-open).
 
 ## 8. Verification (how this was checked)
 
-- `python3 -m unittest discover -s server/tests -t .` — 66 tests,
+- `python3 -m unittest discover -s server/tests -t .` — 95 tests,
   fakes only (no network, no Supabase, no live provider). They pin:
   fill-first drain, 429 → lock → fallback to key 2, empty-200
   (JSON + streaming) failover, request-scoped 400 with no lock,
@@ -302,7 +338,13 @@ caught and the original body is dispatched untouched (fail-open).
   settings toggle, clear-locks, crypto round-trip + tamper,
   backoff ladder, reset clocks, seed idempotency, and the core
   key-switching rule (key 1 timeout/429/empty → key 2 answers,
-  across providers too).
+  across providers too). Plus the 2026-11-28 additions: central
+  keys (master still authenticates; generated key authenticates;
+  revoked/expired/wrong rejected; key returned once, list never
+  returns it; missing-table → 503 with the migration-003 hint;
+  HTTP-level auth on /v1/models) and the extra env seed slots
+  (NVIDIA_API_KEY_2, GEMINI_API_KEY_2 → own deployments,
+  priorities 2 within their provider).
 - End-to-end HTTP test (ephemeral, `/tmp/e2e_local.py`): real
   gateway server against a mock upstream over HTTPS — health,
   central-key valid/invalid, `/v1/models`, non-stream chat with
@@ -310,6 +352,12 @@ caught and the original body is dispatched untouched (fail-open).
   stream → key-2 answer, usage recording. 6/6 pass.
 - `python3 -m py_compile` on all `server/` files; `node --check`
   on `admin/app.js`; YAML parse of `litellm_config.yaml` (inert,
-  kept as rollback) and `render.yaml`; migrations 001 + 002
-  applied in order on local PostgreSQL 16; secret grep over the
-  repo (placeholders only).
+  kept as rollback) and `render.yaml`; migrations 001 + 002 + 003
+  applied in order on local PostgreSQL 16 (003 re-run idempotent);
+  secret grep over the repo (placeholders only).
+- Admin-panel latency: measured with a 120 ms simulated Supabase
+  round-trip per store call (`/tmp/perf_measure.py`, real
+  `AdminAPI.dispatch` in-process) — before/after in §2 above.
+  The 120 ms figure is a model (live /health from the VM takes
+  0.68–1.08 s including the egress proxy; Render → Supabase
+  direct is typically 50–150 ms).

@@ -134,6 +134,11 @@
   .step b { display: block; font-size: .85rem; }
   .step span { font-size: .8rem; color: var(--muted); }
   .arrow { color: var(--muted); font-weight: 700; }
+  /* --- one-time key box (shown exactly once after creation) --- */
+  .once-box { background: var(--warn-soft); border: 1px solid var(--warn);
+    border-radius: var(--radius); padding: 1rem; margin: .75rem 0; }
+  .once-box code { font-size: 1rem; word-break: break-all; background: var(--surface); }
+  .once-box .warn-text { color: var(--warn); font-weight: 700; }
   /* --- login --- */
   #view-login { max-width: 26rem; margin: 4rem auto; background: var(--surface);
     border: 1px solid var(--border); border-radius: var(--radius); padding: 1.5rem; }
@@ -180,6 +185,7 @@
       <h1 id="page-title">Overview</h1>
       <span id="pill-gateway" class="pill mut">gateway: …</span>
       <span id="pill-supabase" class="pill mut">supabase: …</span>
+      <span id="refresh-note" class="muted"></span>
     </div>
     <div id="banner" class="hidden"></div>
 
@@ -238,7 +244,37 @@
           <tbody id="keys-body"><tr><td colspan="8" class="muted">Loading…</td></tr></tbody>
         </table></div>
         <p class="muted">Fill-first drain is normal: key 1 is used until it locks,
-        then key 2. “Key 1 exhausted → key 2 active” is expected, not an error.</p>
+        then key 2. “Key 1 exhausted → key 2 active” is expected, not an error.
+        One provider can have several keys — each key is its own row here
+        (label them so you can tell them apart, e.g. “Gemini 2 — friend”).
+        Keys are tried in priority order within a provider; a second key on
+        the same account does <b>not</b> add to that account's daily cap
+        (OpenRouter 50/day and Gemini ~20/day are per account, not per key).</p>
+
+        <h2>Central API keys</h2>
+        <p class="muted">These are the keys your clients use
+        (<code>Authorization: Bearer …</code>). The master key from Render
+        (<code>LITELLM_MASTER_KEY</code>) always works; keys created here are
+        additional keys with the same access. Create one per client
+        (AntiGravity, phone, curl) so you can revoke one without touching
+        the others.</p>
+        <form id="central-create-form" class="stack">
+          <label>Name <input id="central-name" placeholder="e.g. AntiGravity" required maxlength="100"></label>
+          <button type="submit" class="primary">Create Central API Key</button>
+          <p id="central-form-error" class="error"></p>
+        </form>
+        <div id="central-once" class="once-box hidden">
+          <p class="warn-text">Copy this key now — it will never be shown again.</p>
+          <p><code id="central-once-key"></code>
+          <button id="central-once-copy" class="small">Copy</button></p>
+          <p class="muted">Store it in your client. If you lose it, create a new
+          key and revoke this one — there is no way to retrieve it.</p>
+        </div>
+        <div class="table-wrap"><table>
+          <thead><tr><th>Name</th><th>Key</th><th>Created</th><th>Last used</th><th>Uses</th><th>Status</th><th>Actions</th></tr></thead>
+          <tbody id="central-keys-body"><tr><td colspan="7" class="muted">Loading…</td></tr></tbody>
+        </table></div>
+        <p id="central-keys-error" class="error"></p>
 
         <h2>Add a key</h2>
         <form id="add-key-form" class="stack">
@@ -356,18 +392,18 @@
       <section data-view="central" class="hidden">
         <h2>Central key — the one key clients use</h2>
         <p>Every client (AntiGravity, curl, any OpenAI-compatible tool) uses
-        <b>one</b> key against this gateway. That key is the value of the
-        <code>LITELLM_MASTER_KEY</code> environment variable on the Render
-        web service. The name is kept from LiteLLM days so the Render env
-        contract does not change — in this build it is only a client key,
-        compared locally by the gateway.</p>
-        <p><b>Its value is never shown in this panel</b> — not even to the
-        admin. Find it here:</p>
-        <ol>
-          <li>Render dashboard → service <code>lite-llm-gateway</code> → <b>Environment</b></li>
-          <li>Find <code>LITELLM_MASTER_KEY</code> and click the eye icon to reveal it</li>
-          <li>Copy it into your client as <code>Authorization: Bearer &lt;central-key&gt;</code></li>
-        </ol>
+        <b>one</b> key against this gateway. There are two ways to have one:</p>
+        <ul>
+          <li><b>Dashboard keys</b> — create one per client in
+          <b>API Keys → Central API keys</b>. Each works immediately and can
+          be revoked on its own. This is the recommended way.</li>
+          <li><b>Master key</b> — the value of the
+          <code>LITELLM_MASTER_KEY</code> environment variable on the Render
+          web service. It always works, as a break-glass key. Its value is
+          never shown in this panel — find it in Render → service
+          <code>lite-llm-gateway</code> → <b>Environment</b> →
+          <code>LITELLM_MASTER_KEY</code> → eye icon to reveal.</li>
+        </ul>
         <h3>Gateway base URL</h3>
         <p><code id="central-base-url">–</code>
         <button id="copy-base-url" class="small">Copy</button></p>

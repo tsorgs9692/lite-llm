@@ -25,10 +25,13 @@ proxy alone idled over the 512 MB free tier). Routing:
 
 Central-key auth: /v1/* calls take ONE central key — the value of
 the LITELLM_MASTER_KEY env var (kept its name so the Render env
-contract does not change). It is compared locally with
-hmac.compare_digest; there is no probe and no cache, because the
-comparison costs nothing. The master key has no other power in
-this build: it is simply the one key clients present.
+contract does not change), OR a dashboard-generated key from the
+central_keys table (migration 003). The master key is compared
+locally with hmac.compare_digest; a generated key is looked up by
+SHA-256 hash (the full key is never stored). There is no probe and
+no cache, because the comparison costs nothing and revocation must
+take effect on the next request. The master key has no other power
+in this build: it is simply the one key clients present.
 
 Streaming: chat completions stream with chunked transfer
 encoding; the router peeks for content before relaying, so an
@@ -44,15 +47,19 @@ import json
 import logging
 import time
 import urllib.parse
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+from . import crypto
 from .admin_api import AdminAPI
 from .config import Config
 from .router import Router
-from .store import Store
+from .store import Store, StoreError
 from .upstream import UpstreamClient
 
 log = logging.getLogger("lite-llm.gateway")
+
+UTC = timezone.utc
 
 # Largest chat request body the gateway will read (10 MB). A body
 # over this is rejected with 413 without being read. This bounds
@@ -93,9 +100,37 @@ class Gateway:
         return auth[7:] if auth.lower().startswith("bearer ") else ""
 
     def _client_key_valid(self, token: str) -> bool:
-        if not token or not self.master_key:
+        if not token:
             return False
-        return hmac.compare_digest(token, self.master_key)
+        # 1) The master key (Render env) — unchanged, break-glass.
+        if self.master_key and hmac.compare_digest(token, self.master_key):
+            return True
+        # 2) A dashboard-generated central key (migration 003). The
+        #    store lookup is by SHA-256 hash — the full key is never
+        #    stored, and the hash is what the admin API saved at
+        #    creation. If the table does not exist yet (migration 003
+        #    not run), the lookup raises StoreError and the key is
+        #    simply rejected — the master key above keeps working.
+        try:
+            row = self.store.find_central_key_by_hash(crypto.sha256_hex(token))
+        except StoreError as exc:
+            log.debug("central-keys lookup failed: %s", exc)
+            return False
+        if row is None:
+            return False
+        expires_at = row.get("expires_at")
+        if expires_at:
+            try:
+                if datetime.fromisoformat(str(expires_at)) <= datetime.now(UTC):
+                    return False
+            except ValueError:
+                return False
+        # Best-effort use stamp: a failed touch never fails the request.
+        try:
+            self.store.touch_central_key(str(row["id"]))
+        except StoreError as exc:
+            log.debug("central key touch failed: %s", exc)
+        return True
 
     def _unauthorized(self) -> tuple[int, dict, bytes]:
         body = json.dumps(

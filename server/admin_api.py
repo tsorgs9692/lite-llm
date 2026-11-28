@@ -5,9 +5,12 @@ the upstream key pool, combos, quota overview and gateway
 settings — all backed by Supabase, all behind Supabase Auth.
 It also serves the read-only database browser
 (GET /api/admin/database: row counts + recent rows for the 8 real
-tables, encrypted key material stripped) and the provider/lock
+tables, encrypted key material stripped), the provider/lock
 lists the panel's Providers & Fallback section renders
-(GET /api/admin/providers, GET /api/admin/locks).
+(GET /api/admin/providers, GET /api/admin/locks), and the
+dashboard-generated central keys (POST/GET /api/admin/central-keys,
+POST /api/admin/central-keys/{id}/revoke — migration 003;
+the full key is returned exactly once, at creation).
 There is no separate management UI: the panel IS the admin UI
 (LiteLLM's /ui was removed with LiteLLM itself, 2026-11-28).
 
@@ -34,7 +37,9 @@ from __future__ import annotations
 import json
 import logging
 import re
+import secrets
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
 
 from . import crypto
@@ -49,11 +54,44 @@ UTC = timezone.utc
 _COMBO_NAME_RE = re.compile(r"^[A-Za-z0-9_.\-]+$")
 _PERIODS = {"today": 0, "24h": 1, "7d": 7, "30d": 30}
 
+# Dashboard-generated central keys (migration 003, docs/api-keys-design.md):
+# `sk-gw-` + 42 base64url chars (48 total, ~252 bits from
+# secrets.token_urlsafe(31)). The full key is returned exactly once,
+# at creation, and never stored — only its SHA-256 hex + last4.
+_CENTRAL_KEY_PREFIX = "sk-gw-"
+_CENTRAL_KEY_RANDOM_BYTES = 31
+_MIGRATION_003_HINT = (
+    "central_keys table is missing — run supabase/migrations/003_gateway.sql "
+    "in the Supabase SQL Editor, then retry"
+)
+
+
+def _run_parallel(tasks, max_workers=8):
+    """Run zero-arg callables in parallel, results in order.
+
+    Used by endpoints that fan out over many Supabase round-trips
+    (database browser: 8 tables x 2 calls; overview: per-key daily
+    usage). One PostgREST round-trip is ~50-150 ms, so 16 sequential
+    calls cost ~2 s and the panel felt slow on every click.
+    SupabaseStore is stateless per call (each request builds its own
+    opener), so concurrent calls are safe; MemoryStore is dict
+    reads/writes under the GIL. A single task runs inline, which
+    keeps tracebacks readable in tests.
+    """
+    if len(tasks) <= 1:
+        return [t() for t in tasks]
+    with ThreadPoolExecutor(max_workers=min(max_workers, len(tasks))) as pool:
+        return list(pool.map(lambda t: t(), tasks))
+
 # Tables the admin panel's Database section may browse. This is the
 # complete list of REAL gateway tables (migrations 001+002) — the
 # stray gw_* tables from a bad 2026-11-28 browser run are NOT here
-# and are never read or displayed. Rows are read-only; the panel
-# has no edit/delete buttons for them.
+# and are never read or displayed. Migration 003 adds a 9th real
+# table, central_keys, which is DELIBERATELY excluded: this view
+# renders every column except encrypted_key, and key_hash values
+# have no business being displayed. Central keys are managed only
+# through API Keys (list / create / revoke below). Rows are
+# read-only; the panel has no edit/delete buttons for them.
 _DB_TABLES = {
     "provider_keys": {
         "order": "created_at.desc",
@@ -165,13 +203,17 @@ class AdminAPI:
         user = self.supabase.verify_user(token)
         if user is None:
             raise AdminAuthError(401, "invalid or expired token")
-        if not self.store.list_admins():
-            raise AdminAuthError(
-                403,
-                "no admin configured yet — insert your Supabase Auth user id "
-                "into public.admins (see README §1 step 5)",
-            )
         if not self.store.is_admin(str(user.get("id"))):
+            # One store call in the common path (was: list_admins +
+            # is_admin on every request). Only when the user is NOT
+            # an admin do we check whether any admin exists at all,
+            # to pick the right 403 message.
+            if not self.store.list_admins():
+                raise AdminAuthError(
+                    403,
+                    "no admin configured yet — insert your Supabase Auth user id "
+                    "into public.admins (see README §1 step 5)",
+                )
             raise AdminAuthError(403, "this account is not the gateway admin")
         return user
 
@@ -231,24 +273,38 @@ class AdminAPI:
             return 200, {"locks": self.store.list_locks()}
         if method == "GET" and rest == ["database"]:
             return 200, self.database()
+        if method == "GET" and rest == ["central-keys"]:
+            return 200, {"central_keys": self.list_central_keys()}
+        if method == "POST" and rest == ["central-keys"]:
+            return 201, self.generate_central_key(data, user)
+        if method == "POST" and len(rest) == 3 and rest[0] == "central-keys" and rest[2] == "revoke":
+            return 200, self.revoke_central_key(rest[1])
         raise AdminError(404, f"unknown admin endpoint: {method} {path}")
 
     # -- endpoints --------------------------------------------------------------
     def overview(self) -> dict:
         today = utc_today()
-        keys = self._key_views()
-        active = None
-        provider = self.store.last_successful_provider(today)
-        if provider:
-            active = provider
-        elif keys:
-            active = next((k["provider"] for k in keys if k["is_active"]), None)
+        # One parallel batch instead of 5 sequential calls + the
+        # per-key daily_used loop inside _key_views (see _run_parallel).
+        keys_rows, requests_today, fallbacks, provider, combos = _run_parallel(
+            [
+                lambda: self.store.list_keys(active_only=False),
+                lambda: self.store.requests_on_day(today),
+                lambda: self.store.fallback_events_on_day(today),
+                lambda: self.store.last_successful_provider(today),
+                lambda: self.store.list_combos(),
+            ]
+        )
+        keys = self._key_views(rows=keys_rows)
+        active = provider or next(
+            (k["provider"] for k in keys if k["is_active"]), None
+        )
         return {
-            "requests_today": self.store.requests_on_day(today),
+            "requests_today": requests_today,
             "active_provider": active,
-            "fallback_events_today": self.store.fallback_events_on_day(today),
+            "fallback_events_today": fallbacks,
             "keys": keys,
-            "combos": self.store.list_combos(),
+            "combos": combos,
         }
 
     def health(self) -> dict:
@@ -261,47 +317,59 @@ class AdminAPI:
         """Read-only browse of the 8 real gateway tables: row counts
         plus the most recent rows of each. Encrypted key material is
         stripped before anything leaves the server; the panel renders
-        these rows read-only (no edit/delete actions exist)."""
-        tables = []
-        for name, spec in _DB_TABLES.items():
-            rows = [
-                {k: v for k, v in row.items() if k not in _DB_HIDDEN_COLUMNS}
-                for row in self.store.recent_rows(
-                    name, _DB_ROW_LIMIT, spec["order"]
-                )
+        these rows read-only (no edit/delete actions exist). The
+        per-table work runs in parallel (8 tables x 2 calls in one
+        wave instead of 16 sequential round-trips — the Database
+        section was the slowest click in the panel)."""
+        tables = _run_parallel(
+            [
+                lambda name=name, spec=spec: self._database_table(name, spec)
+                for name, spec in _DB_TABLES.items()
             ]
-            columns = sorted({key for row in rows for key in row})
-            tables.append(
-                {
-                    "name": name,
-                    "description": spec["description"],
-                    "count": self.store.count_rows(name),
-                    "columns": columns,
-                    "rows": rows,
-                }
-            )
+        )
         return {"tables": tables}
 
-    def _key_views(self) -> list[dict]:
+    def _database_table(self, name: str, spec: dict) -> dict:
+        rows = [
+            {k: v for k, v in row.items() if k not in _DB_HIDDEN_COLUMNS}
+            for row in self.store.recent_rows(name, _DB_ROW_LIMIT, spec["order"])
+        ]
+        columns = sorted({key for row in rows for key in row})
+        return {
+            "name": name,
+            "description": spec["description"],
+            "count": self.store.count_rows(name),
+            "columns": columns,
+            "rows": rows,
+        }
+
+    def _key_views(self, rows=None) -> list[dict]:
         today = utc_today()
-        views = []
-        for key in self.store.list_keys(active_only=False):
-            views.append(
-                {
-                    "id": key.get("id"),
-                    "provider": key.get("provider"),
-                    "label": key.get("label"),
-                    "key_last4": key.get("key_last4"),
-                    "status": key.get("status"),
-                    "is_active": bool(key.get("is_active")),
-                    "daily_used": self.store.daily_used(str(key["id"]), today),
-                    "daily_limit": key.get("daily_limit"),
-                    "last_error": key.get("last_error"),
-                    "model": key.get("model"),
-                    "litellm_deployment": key.get("litellm_deployment"),
-                }
-            )
-        return views
+        if rows is None:
+            rows = self.store.list_keys(active_only=False)
+        # Daily usage per key in parallel (was: one sequential call
+        # per key — the /keys and /overview endpoints paid N+1).
+        used = _run_parallel(
+            [lambda r=r: self.store.daily_used(str(r["id"]), today) for r in rows]
+        )
+        return [self._key_view(row, daily) for row, daily in zip(rows, used)]
+
+    def _key_view(self, row: dict, daily_used: int | None = None) -> dict:
+        if daily_used is None:
+            daily_used = self.store.daily_used(str(row["id"]), utc_today())
+        return {
+            "id": row.get("id"),
+            "provider": row.get("provider"),
+            "label": row.get("label"),
+            "key_last4": row.get("key_last4"),
+            "status": row.get("status"),
+            "is_active": bool(row.get("is_active")),
+            "daily_used": daily_used,
+            "daily_limit": row.get("daily_limit"),
+            "last_error": row.get("last_error"),
+            "model": row.get("model"),
+            "litellm_deployment": row.get("litellm_deployment"),
+        }
 
     def add_key(self, data: dict) -> dict:
         provider = str(data.get("provider") or "").strip()
@@ -467,28 +535,125 @@ class AdminAPI:
             "by_model": by_model,
         }
 
+    # -- central keys (dashboard-generated client keys) ------------------
+    # Design: docs/api-keys-design.md. The full key is returned exactly
+    # once, in the create response; only its SHA-256 hex + last4 are
+    # stored. List/revoke never return the key or its hash. The
+    # gateway accepts a generated key the same way it accepts the
+    # master key (server/gateway.py _client_key_valid).
+
+    def _central_keys_call(self, fn):
+        """Run a store call, translating a missing central_keys table
+        into the clear 503 that tells the owner to run migration 003
+        (PostgREST PGRST205) instead of a cryptic 500."""
+        try:
+            return fn()
+        except StoreError as exc:
+            if "PGRST205" in str(exc):
+                raise AdminError(503, _MIGRATION_003_HINT) from exc
+            raise
+
+    @staticmethod
+    def _central_key_status(row: dict) -> str:
+        if row.get("revoked_at"):
+            return "revoked"
+        expires_at = row.get("expires_at")
+        if expires_at:
+            try:
+                if datetime.fromisoformat(str(expires_at)) <= datetime.now(UTC):
+                    return "expired"
+            except ValueError:
+                return "expired"
+        return "active"
+
+    @classmethod
+    def _central_key_view(cls, row: dict, full_key: str | None = None) -> dict:
+        """Public view of a central key. ``full_key`` is passed ONLY
+        by generate_central_key, at creation — never by list/revoke."""
+        view = {
+            "id": row.get("id"),
+            "name": row.get("name"),
+            "key_last4": row.get("key_last4"),
+            "created_at": row.get("created_at"),
+            "last_used_at": row.get("last_used_at"),
+            "use_count": int(row.get("use_count") or 0),
+            "expires_at": row.get("expires_at"),
+            "revoked_at": row.get("revoked_at"),
+            "status": cls._central_key_status(row),
+        }
+        if full_key is not None:
+            view["key"] = full_key
+        return view
+
+    def list_central_keys(self) -> list[dict]:
+        rows = self._central_keys_call(lambda: self.store.list_central_keys())
+        return [self._central_key_view(row) for row in rows]
+
+    def generate_central_key(self, data: dict, user: dict) -> dict:
+        name = str(data.get("name") or "").strip()
+        if not name:
+            raise AdminError(400, "name is required")
+        if len(name) > 100:
+            raise AdminError(400, "name must be 100 characters or fewer")
+        expires_at = None
+        if data.get("expires_at"):
+            try:
+                expires_at = datetime.fromisoformat(str(data["expires_at"]))
+            except ValueError as exc:
+                raise AdminError(400, "expires_at must be an ISO timestamp") from exc
+            if expires_at.tzinfo is None:
+                expires_at = expires_at.replace(tzinfo=UTC)
+            if expires_at <= datetime.now(UTC):
+                raise AdminError(400, "expires_at must be in the future")
+            expires_at = expires_at.isoformat()
+        # 48 chars total, ~252 bits of CSPRNG entropy. The full value
+        # exists only in this scope and the create response below.
+        full_key = _CENTRAL_KEY_PREFIX + secrets.token_urlsafe(
+            _CENTRAL_KEY_RANDOM_BYTES
+        )
+        row = self._central_keys_call(
+            lambda: self.store.insert_central_key(
+                {
+                    "id": str(uuid.uuid4()),
+                    "name": name,
+                    "key_hash": crypto.sha256_hex(full_key),
+                    "key_last4": crypto.key_last4(full_key),
+                    "created_by": str(user.get("id")) if user.get("id") else None,
+                    "expires_at": expires_at,
+                }
+            )
+        )
+        # Log id + last4 only — never the full key.
+        log.info(
+            "central key created id=%s name=%s by=%s",
+            row.get("id"),
+            name,
+            user.get("id"),
+        )
+        return self._central_key_view(row, full_key=full_key)
+
+    def revoke_central_key(self, key_id: str) -> dict:
+        row = self._central_keys_call(
+            lambda: self.store.get_central_key(key_id)
+        )
+        if row is None:
+            raise AdminError(404, f"no central key with id {key_id!r}")
+        if row.get("revoked_at"):
+            return self._central_key_view(row)
+        updated = self._central_keys_call(
+            lambda: self.store.update_central_key(
+                key_id, {"revoked_at": datetime.now(UTC).isoformat()}
+            )
+        )
+        log.info("central key revoked id=%s name=%s", key_id, row.get("name"))
+        return self._central_key_view(updated or row)
+
     # -- internals ------------------------------------------------------------
     def _get_key_or_404(self, key_id: str) -> dict:
         key = self.store.get_key(key_id)
         if key is None:
             raise AdminError(404, f"no key with id {key_id!r}")
         return key
-
-    def _key_view(self, row: dict) -> dict:
-        today = utc_today()
-        return {
-            "id": row.get("id"),
-            "provider": row.get("provider"),
-            "label": row.get("label"),
-            "key_last4": row.get("key_last4"),
-            "status": row.get("status"),
-            "is_active": bool(row.get("is_active")),
-            "daily_used": self.store.daily_used(str(row["id"]), today),
-            "daily_limit": row.get("daily_limit"),
-            "last_error": row.get("last_error"),
-            "model": row.get("model"),
-            "litellm_deployment": row.get("litellm_deployment"),
-        }
 
     def _insert_key_row(
         self, *, provider, label, key, model, daily_limit, meta

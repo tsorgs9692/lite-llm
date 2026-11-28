@@ -36,7 +36,15 @@ services:
         sync: false
       - key: NVIDIA_API_KEY
         sync: false
+      - key: NVIDIA_API_KEY_2
+        sync: false
+      - key: NVIDIA_API_KEY_3
+        sync: false
       - key: GEMINI_API_KEY
+        sync: false
+      - key: GEMINI_API_KEY_2
+        sync: false
+      - key: GEMINI_API_KEY_3
         sync: false
       # Paid fallback, off by default — set only if Grok is funded and enabled.
       - key: XAI_API_KEY

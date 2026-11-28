@@ -88,6 +88,32 @@ class Store:
     def delete_key(self, key_id: str) -> bool:
         raise NotImplementedError
 
+    # -- central keys (dashboard-generated client keys) --------------
+    # The full key is NEVER stored: only its SHA-256 hex + last4.
+    # See docs/api-keys-design.md. Deliberately NOT part of the
+    # panel's Database browser (admin_api._DB_TABLES): that view
+    # renders every column except encrypted_key, and key_hash values
+    # have no business being displayed.
+    def list_central_keys(self) -> list[dict]:
+        raise NotImplementedError
+
+    def get_central_key(self, key_id: str) -> dict | None:
+        raise NotImplementedError
+
+    def find_central_key_by_hash(self, key_hash: str) -> dict | None:
+        """The active (revoked_at IS NULL) row for a key hash."""
+        raise NotImplementedError
+
+    def insert_central_key(self, row: dict) -> dict:
+        raise NotImplementedError
+
+    def update_central_key(self, key_id: str, patch: dict) -> dict:
+        raise NotImplementedError
+
+    def touch_central_key(self, key_id: str) -> dict:
+        """Best-effort use stamp: last_used_at = now, use_count += 1."""
+        raise NotImplementedError
+
     # -- model locks --------------------------------------------------
     def list_locks(self) -> list[dict]:
         raise NotImplementedError
@@ -251,6 +277,51 @@ class SupabaseStore(Store):
             lambda: self.client.delete("provider_keys", {"id": f"eq.{key_id}"})
         )
         return bool(deleted)
+
+    # -- central keys ---------------------------------------------------
+    def list_central_keys(self):
+        rows = self._wrap(
+            lambda: self.client.select("central_keys", order="created_at.desc")
+        )
+        return [dict(r) for r in rows]
+
+    def get_central_key(self, key_id):
+        rows = self._wrap(
+            lambda: self.client.select("central_keys", filters={"id": f"eq.{key_id}"})
+        )
+        return dict(rows[0]) if rows else None
+
+    def find_central_key_by_hash(self, key_hash):
+        rows = self._wrap(
+            lambda: self.client.select(
+                "central_keys",
+                filters={"key_hash": f"eq.{key_hash}", "revoked_at": "is.null"},
+            )
+        )
+        return dict(rows[0]) if rows else None
+
+    def insert_central_key(self, row):
+        return self._wrap(lambda: self.client.insert("central_keys", dict(row)))
+
+    def update_central_key(self, key_id, patch):
+        updated = self._wrap(
+            lambda: self.client.update(
+                "central_keys", {"id": f"eq.{key_id}"}, dict(patch)
+            )
+        )
+        return dict(updated[0]) if updated else {}
+
+    def touch_central_key(self, key_id):
+        row = self.get_central_key(key_id)
+        if row is None:
+            return {}
+        return self.update_central_key(
+            key_id,
+            {
+                "last_used_at": datetime.now(UTC).isoformat(),
+                "use_count": int(row.get("use_count") or 0) + 1,
+            },
+        )
 
     # -- model locks --------------------------------------------------
     def list_locks(self):
@@ -499,6 +570,7 @@ class MemoryStore(Store):
         self.settings: dict[str, object] = {}
         self.providers: dict[str, dict] = {}
         self.admins: dict[str, dict] = {}
+        self.central_keys: dict[str, dict] = {}
 
     # -- keys -----------------------------------------------------------
     def list_keys(self, provider=None, active_only=True):
@@ -536,6 +608,50 @@ class MemoryStore(Store):
 
     def delete_key(self, key_id):
         return self.keys.pop(str(key_id), None) is not None
+
+    # -- central keys -----------------------------------------------------
+    def list_central_keys(self):
+        rows = sorted(
+            self.central_keys.values(),
+            key=lambda r: str(r.get("created_at", "")),
+            reverse=True,
+        )
+        return [dict(r) for r in rows]
+
+    def get_central_key(self, key_id):
+        row = self.central_keys.get(str(key_id))
+        return dict(row) if row else None
+
+    def find_central_key_by_hash(self, key_hash):
+        for row in self.central_keys.values():
+            if row.get("key_hash") == key_hash and not row.get("revoked_at"):
+                return dict(row)
+        return None
+
+    def insert_central_key(self, row):
+        import uuid
+
+        row = dict(row)
+        row.setdefault("id", str(uuid.uuid4()))
+        row.setdefault("created_at", datetime.now(UTC).isoformat())
+        row.setdefault("use_count", 0)
+        self.central_keys[row["id"]] = row
+        return dict(row)
+
+    def update_central_key(self, key_id, patch):
+        row = self.central_keys.get(str(key_id))
+        if row is None:
+            return {}
+        row.update(patch)
+        return dict(row)
+
+    def touch_central_key(self, key_id):
+        row = self.central_keys.get(str(key_id))
+        if row is None:
+            return {}
+        row["last_used_at"] = datetime.now(UTC).isoformat()
+        row["use_count"] = int(row.get("use_count") or 0) + 1
+        return dict(row)
 
     # -- locks ------------------------------------------------------------
     def list_locks(self):

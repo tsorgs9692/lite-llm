@@ -20,9 +20,11 @@ delete), Providers & Fallback (the 5 providers, the `chat` chain
 visualised, per-model locks), Usage (today / 24h / 7d / 30d, by
 provider / model / key, recent requests), Database (read-only browse
 of all 8 tables with row counts), Settings (paid Grok toggle, daily
-budget) and Central Key (where to find the one client key). It lets
+budget) and Central Key (create dashboard-generated central keys, or
+find the master key in Render). It lets
 the admin add keys and custom providers with no restart. Full key
-values are never displayed — only last-4.
+values are never displayed — only last-4 (a newly created central
+key is shown exactly once, at creation).
 
 **Private by design:** this repo is PUBLIC (since 2026-11-28) but holds
 gateway config only, never secrets — no API key, token or password is
@@ -53,13 +55,18 @@ the admin panel itself is for the owner only (Supabase Auth login).
 ### 1. Supabase project (new accounts for this gateway)
 
 1. Create a project at https://supabase.com (free, no card).
-2. In the SQL editor, run `supabase/migrations/001_gateway.sql` and
-   then `supabase/migrations/002_gateway.sql` **in order**. 001 creates
+2. In the SQL editor, run `supabase/migrations/001_gateway.sql`,
+   then `supabase/migrations/002_gateway.sql`, then
+   `supabase/migrations/003_gateway.sql` **in order**. 001 creates
    `provider_keys`, `model_locks`, `usage_history`, `usage_ledger`,
    `combos` and `admin_settings`; 002 adds the `providers` and `admins`
    tables plus key metadata columns — with RLS on and **no policies
    for `anon`/`authenticated`** — the frontend never queries these
-   tables directly.
+   tables directly. 003 adds `central_keys` (dashboard-generated
+   central API keys; RLS on, no policies, service-role only). The
+   gateway works without 003 (the master key keeps working), but the
+   panel's "Create Central API Key" button returns a clear error
+   telling you to run it until you do.
 3. Create the ONE admin user: Authentication → Users → Add user
    (custom email + password). Then, in the SQL editor, register them:
    `insert into public.admins (user_id, email) values ('<the user's
@@ -106,13 +113,23 @@ the admin panel itself is for the owner only (Supabase Auth login).
    Gemini: quota check; Grok: `GET /v1/models` — also reveals
    whether credits exist). Invalid key → rejected, nothing stored.
 3. The key joins rotation immediately — no restart, no redeploy.
-4. The one central key is the value of the `LITELLM_MASTER_KEY` env
-   var (Render dashboard → Environment; the name is kept so the
-   Render env contract does not change). Clients use it as
-   `Authorization: Bearer <central-key>` with `model: "chat"`.
-   There is no separate virtual-key system any more: LiteLLM was
-   removed 2026-11-28 (its proxy alone idles over the 512 MB
-   Render free tier — see "How the gateway is wired" below).
+   One provider can have several keys: add each one with its own
+   label (the panel groups the list by provider). Keys are tried in
+   priority order within a provider. Note the honest limit: a second
+   key on the **same account** adds failover, not capacity — OpenRouter
+   50/day and Gemini ~20/day are per account, not per key. Extra keys
+   only add requests when they belong to different accounts. Env-based
+   keys are seeded at startup too: `OPENROUTER_API_KEY_1/2/3`,
+   `NVIDIA_API_KEY` (+ `_2`/`_3`), `GEMINI_API_KEY` (+ `_2`/`_3`).
+4. Central keys — the key(s) clients use. The value of the
+   `LITELLM_MASTER_KEY` env var (Render dashboard → Environment)
+   always works, as the break-glass key. You can also create
+   additional central keys from the panel: **API Keys → Create
+   Central API Key** (name it per client — AntiGravity, phone, curl).
+   The full key is shown **once**, in a warning box — copy it then;
+   it is never shown again and only its SHA-256 hash + last4 are
+   stored. Each key can be revoked on its own. Design + provider
+   research: `docs/api-keys-design.md`.
 
 ### 4. Use it
 
@@ -211,18 +228,29 @@ keys at a glance — how many keys are installed, and a per-key list
 live from the backend and auto-refreshed every 10 s, with a loading
 state while fetching and an error banner if the backend is
 unreachable. Other pages: API Keys (add / test / enable / disable /
-rotate / delete, custom-provider form), Providers & Fallback (the 5
+rotate / delete, custom-provider form, **Create Central API Key**
+with show-once key + per-key revoke), Providers & Fallback (the 5
 providers, the `chat` chain visualised, per-model locks), Usage
 (today / 24h / 7d / 30d, by provider / model / key, recent requests),
-Database (read-only browse of all 8 tables with row counts),
+Database (read-only browse of all 8 tables with row counts — the
+9th table, `central_keys`, is deliberately excluded: the browser
+renders every column except `encrypted_key`, and key hashes have
+no business being displayed; central keys are managed only through
+API Keys),
 Settings (paid Grok toggle, central-key daily budget) and Central Key
 (where to find the one client key in Render). The panel self-
 configures: it fetches the Supabase URL + anon key from the
 gateway's public `GET /api/admin/config` (anon key only), so no
 frontend env vars are needed. Full key values are never displayed —
-only last-4.
+only last-4. **Speed:** each section shows its cached data instantly
+on click (stale-while-revalidate) and refreshes in the background
+("refreshing…" in the topbar); section endpoints run in parallel on
+the server (the Database view was 16 sequential round-trips, now one
+parallel wave). The 10 s poll skips hidden tabs. The first request
+after 15 min idle still takes ~30–60 s — the gateway sleeps on
+Render free, and no frontend trick can fix that.
 
-**Status: built and unit-tested (77 tests, see `server/tests/`).**
+**Status: built and unit-tested (95 tests, see `server/tests/`).**
 The `/api/admin/*` endpoints are served by the gateway's thin admin
 layer (`server/admin_api.py`, JWT + admins-table check on every
 call; plaintext keys are never returned — `key_last4` only). The
@@ -316,6 +344,12 @@ Dockerfile                 python:3.12-slim + gateway server (pip install
 supabase/migrations/       001_gateway.sql — provider_keys, model_locks,
                            usage_history, usage_ledger, combos, admin_settings
                            002_gateway.sql — providers, admins, key metadata
+                           003_gateway.sql — central_keys (dashboard-generated
+                           central API keys; SHA-256 hash + last4 only)
+docs/api-keys-design.md    how major providers design API keys (OpenAI,
+                           Anthropic, Stripe, GitHub, Supabase, Cloudflare,
+                           OpenRouter) and the decisions taken for this
+                           gateway — including multi-key per provider
 server/                    gateway server (stdlib + cryptography only):
                            gateway.py (front door), supervisor.py (entrypoint),
                            gateway_dev.py (local dev), router.py (fallback
