@@ -143,20 +143,47 @@ class RenderSync:
             ) from exc
 
     # -- env-var list (GET-then-merge; the ONLY PUT is put_env) ---------
-    def list_env(self) -> list[dict]:
-        """GET the service's env vars, normalised to [{"key", "value"}].
+    # Render paginates this list: each item carries a ``cursor`` and
+    # the last item's cursor fetches the next page (empty page = end).
+    # A single page is NOT guaranteed — the list is ~11 vars today but
+    # grows with every synced key, and a partial list fed into the
+    # merged PUT would silently DROP the missing vars (the
+    # LITELLM_MASTER_KEY wipe). Follow cursors until an empty page,
+    # a missing/repeated cursor, or the page cap.
+    _MAX_ENV_PAGES = 50
 
-        Render returns [{"envVar": {"key", "value"}, "cursor"}]; the
-        cursor is pagination bookkeeping and is dropped — the list
-        is small (tens of vars) and one page covers it.
-        """
-        raw = self._request("GET", f"/services/{self.service_id}/env-vars")
+    def list_env(self) -> list[dict]:
+        """GET the service's env vars, normalised to [{"key", "value"}],
+        following pagination cursors to the end of the list.
+
+        Render returns [{"envVar": {"key", "value"}, "cursor"}];
+        the cursor of the last item fetches the next page. Vars are
+        deduplicated by key (a repeated page can never duplicate a
+        var into the merged PUT)."""
         result: list[dict] = []
-        for item in raw if isinstance(raw, list) else []:
-            entry = item.get("envVar") or {} if isinstance(item, dict) else {}
-            key = entry.get("key")
-            if key:
-                result.append({"key": key, "value": entry.get("value") or ""})
+        seen_keys: set[str] = set()
+        seen_cursors: set[str] = set()
+        cursor: str | None = None
+        for _ in range(self._MAX_ENV_PAGES):
+            path = f"/services/{self.service_id}/env-vars"
+            if cursor:
+                path += "?cursor=" + urllib.parse.quote(cursor, safe="")
+            raw = self._request("GET", path)
+            items = raw if isinstance(raw, list) else []
+            if not items:
+                break
+            for item in items:
+                entry = item.get("envVar") or {} if isinstance(item, dict) else {}
+                key = entry.get("key")
+                if key and key not in seen_keys:
+                    seen_keys.add(key)
+                    result.append({"key": key, "value": entry.get("value") or ""})
+            last = items[-1] if isinstance(items[-1], dict) else {}
+            last_cursor = last.get("cursor") or None
+            if not last_cursor or last_cursor in seen_cursors:
+                break
+            seen_cursors.add(last_cursor)
+            cursor = last_cursor
         return result
 
     def put_env(self, variables: list[dict]) -> None:
