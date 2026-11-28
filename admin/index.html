@@ -1,0 +1,121 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>lite-llm — Admin</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { font-family: system-ui, sans-serif; max-width: 960px; margin: 2rem auto; padding: 0 1rem; line-height: 1.5; }
+  h1 { font-size: 1.4rem; } h2 { font-size: 1.1rem; margin-top: 2rem; border-bottom: 1px solid #8884; padding-bottom: .25rem; }
+  table { border-collapse: collapse; width: 100%; font-size: .9rem; }
+  th, td { border: 1px solid #8884; padding: .4rem .6rem; text-align: left; }
+  input, select, button { font: inherit; padding: .4rem .6rem; margin: .2rem 0; }
+  button { cursor: pointer; }
+  .cards { display: flex; flex-wrap: wrap; gap: .75rem; }
+  .card { border: 1px solid #8884; border-radius: .5rem; padding: .75rem 1rem; min-width: 10rem; }
+  .card b { display: block; font-size: 1.4rem; }
+  .badge { border-radius: 1rem; padding: .1rem .6rem; font-size: .8rem; }
+  .active { background: #2a7d2a33; } .cooldown { background: #b5890033; }
+  .disabled, .invalid { background: #b3261e33; }
+  .bar { height: .5rem; background: #8883; border-radius: .25rem; overflow: hidden; }
+  .bar > div { height: 100%; background: #2a7d2a; }
+  .hidden { display: none; }
+  .muted { opacity: .7; font-size: .85rem; }
+  #login-error, #form-error { color: #b3261e; }
+  progress { width: 100%; }
+</style>
+</head>
+<body>
+<h1>lite-llm — private admin panel</h1>
+<p class="muted">One admin only. Login is Supabase Auth (email + password, public
+signup OFF). The gateway's upstream keys never appear in this page —
+only their last 4 characters and usage counters.</p>
+
+<!-- Login (only view until authenticated) -->
+<section id="login-view">
+  <h2>Sign in</h2>
+  <form id="login-form">
+    <label>Email<br><input type="email" id="login-email" required autocomplete="username"></label><br>
+    <label>Password<br><input type="password" id="login-password" required autocomplete="current-password"></label><br>
+    <button type="submit">Sign in</button>
+    <p id="login-error"></p>
+  </form>
+  <p class="muted">No registration link exists on purpose: the single admin
+  account is created in the Supabase dashboard, and "Allow new users to
+  sign up" is OFF.</p>
+</section>
+
+<!-- Dashboard (hidden until login) -->
+<section id="dashboard-view" class="hidden">
+  <p><button id="signout-btn">Sign out</button>
+  <span id="admin-email" class="muted"></span></p>
+
+  <h2>Overview</h2>
+  <div class="cards" id="overview-cards">
+    <div class="card">Requests today<b id="ov-requests">–</b></div>
+    <div class="card">Active provider<b id="ov-provider">–</b></div>
+    <div class="card">Fallback events today<b id="ov-fallbacks">–</b></div>
+    <div class="card">OpenRouter resets in<b id="ov-reset">–</b></div>
+  </div>
+  <p class="muted">OpenRouter's daily cap resets 00:00 UTC = <b>05:30 IST</b>.
+  The countdown is computed locally — OpenRouter exposes no reset API.</p>
+
+  <h2>Keys</h2>
+  <table>
+    <thead><tr><th>Provider</th><th>Label</th><th>Key</th><th>Status</th><th>Used today</th><th>Last error</th><th></th></tr></thead>
+    <tbody id="keys-body"><tr><td colspan="7" class="muted">Loading…</td></tr></tbody>
+  </table>
+  <p class="muted">Fill-first drain is normal: key 1 is used until it locks,
+  then key 2. "Key 1 exhausted → key 2 active" is expected, not an error.</p>
+
+  <h2>Add a key</h2>
+  <form id="add-key-form">
+    <select id="add-provider">
+      <option value="openrouter">OpenRouter</option>
+      <option value="nvidia_nim">NVIDIA NIM</option>
+      <option value="gemini">Gemini</option>
+      <option value="xai">Grok (xAI) — paid only</option>
+      <option value="custom">Custom provider</option>
+    </select>
+    <input id="add-label" placeholder="Label, e.g. Friend 1 — Aarav" required>
+    <input id="add-key" type="password" placeholder="Paste the upstream API key" required autocomplete="off">
+    <button type="submit">Validate &amp; add</button>
+    <p id="form-error"></p>
+    <p class="muted">The key is validated live against its provider before
+    anything is stored, then encrypted (AES-256-GCM) server-side. It joins
+    rotation immediately — no restart.</p>
+  </form>
+
+  <h2>Add a custom provider</h2>
+  <form id="add-provider-form">
+    <input id="cp-name" placeholder="Display name, e.g. My Llama Server" required>
+    <input id="cp-base-url" placeholder="Base URL, must end in /v1" required>
+    <input id="cp-model" placeholder="Model ID as the provider reports it" required>
+    <input id="cp-key" type="password" placeholder="Provider API key" required autocomplete="off">
+    <button type="submit">Validate &amp; add provider</button>
+    <p class="muted">Validation calls GET {base_url}/models with the key.
+    The provider must be OpenAI-compatible (/v1/chat/completions).</p>
+  </form>
+
+  <h2>Quota</h2>
+  <div id="quota-list"><p class="muted">Loading…</p></div>
+  <p class="muted">Counters are OURS, counted from usage_ledger — no provider
+  exposes a reset countdown. Per-key counters are never summed into one
+  pool: each account's 50/day is its own.</p>
+
+  <h2>Combos (fallback chains)</h2>
+  <div id="combos-list"><p class="muted">Loading…</p></div>
+
+  <h2>Settings</h2>
+  <label><input type="checkbox" id="paid-fallback-toggle"> Paid fallback (Grok) enabled</label>
+  <p class="muted">Off by default. Grok spends real money — it stays last in
+  the chain and behind a daily spend cap even when enabled.</p>
+  <p><button id="clear-locks-btn">Clear all model locks</button>
+  <span class="muted">Manually re-activate locked models (same as marking a key active).</span></p>
+</section>
+
+<script src="./config.js"></script>
+<script src="./app.js"></script>
+</body>
+</html>
