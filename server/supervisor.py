@@ -32,6 +32,7 @@ import logging
 import signal
 import sys
 import threading
+import time
 
 from . import seed as seed_module
 from .config import Config, ConfigError
@@ -40,6 +41,37 @@ from .store import SupabaseStore
 from .supabase_client import SupabaseClient
 
 log = logging.getLogger("lite-llm.supervisor")
+
+# How often a failed startup seed retries (seconds). The seed is
+# idempotent, so retrying is safe; the loop exits on the first
+# success or when the process shuts down.
+SEED_RETRY_INTERVAL_S = 60
+
+
+def _seed_loop(store, encryption_key, stop_flag, interval_s=SEED_RETRY_INTERVAL_S):
+    """Seed env keys, retrying until the first success.
+
+    Supabase can be down exactly when the gateway boots (a deploy
+    during a Supabase blip, a cold start). The old code tried once
+    and never retried, so the gateway served with no keys until the
+    next deploy — and the router 503'd every chat request. This
+    loop retries every ``interval_s`` until a seed attempt succeeds
+    (seed_env_keys is idempotent), then exits. Runs on a daemon
+    thread; the stop flag ends it on shutdown.
+    """
+    while not stop_flag["flag"]:
+        try:
+            changed = seed_module.seed_env_keys(store, encryption_key)
+            log.info("seeded %d env key(s) into the rotation pool", changed)
+            return
+        except Exception:  # noqa: BLE001 — Supabase down: retry, don't die
+            log.exception(
+                "startup seeding failed; retrying in %ss", interval_s
+            )
+        for _ in range(int(interval_s)):
+            if stop_flag["flag"]:
+                return
+            time.sleep(1)
 
 
 def main() -> int:
@@ -81,11 +113,16 @@ def main() -> int:
     signal.signal(signal.SIGINT, _shutdown)
 
     # Seed env keys into the rotation pool (best effort, never fatal).
-    try:
-        changed = seed_module.seed_env_keys(store, config.encryption_key)
-        log.info("seeded %d env key(s) into the rotation pool", changed)
-    except Exception:  # noqa: BLE001 — Supabase down: serve anyway
-        log.exception("startup seeding failed (continuing without it)")
+    # A daemon thread retries until the first success, so a Supabase
+    # blip at boot time cannot leave the gateway keyless until the
+    # next deploy — see _seed_loop.
+    seed_thread = threading.Thread(
+        target=_seed_loop,
+        args=(store, config.encryption_key, stopping),
+        daemon=True,
+        name="seed-retry",
+    )
+    seed_thread.start()
 
     # Block on the gateway server until a shutdown signal arrives.
     try:
