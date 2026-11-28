@@ -1,0 +1,86 @@
+# lite-llm — Render Blueprint (free tier, no card)
+#
+# One Blueprint provisions BOTH services from this repo:
+#   1. lite-llm-gateway — free web service (LiteLLM Proxy, Docker)
+#   2. gateway-admin    — free static site (the admin frontend, ./admin)
+#
+# FREE-TIER FACTS (verified in the research report, 2026-11-28):
+# - 750 instance-hours/month are POOLED per workspace: ONE web service
+#   running 24/7 fits; two do not. Do not add a second web service,
+#   background worker or cron job to this Blueprint.
+# - The free web service has 512 MB RAM and <1 CPU, and SPINS DOWN after
+#   15 min idle (~30-60 s cold start on the next request). Clients must
+#   tolerate long timeouts / retries.
+# - Static sites are free and unlimited.
+# - Do NOT use Render Postgres here: the free database expires after
+#   ~30 days. The database is Supabase (external), see DATABASE_URL.
+# - Deploy: Render Dashboard -> New -> Blueprint -> connect this repo.
+#   All secrets are set in the Render dashboard (sync: false below);
+#   nothing secret is ever committed to the repo.
+
+services:
+  - type: web
+    name: lite-llm-gateway
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    plan: free
+    numInstances: 1
+    healthCheckPath: /health
+    envVars:
+      # Upstream provider keys — set in the Render dashboard, never here.
+      - key: OPENROUTER_API_KEY_1
+        sync: false
+      - key: OPENROUTER_API_KEY_2
+        sync: false
+      - key: OPENROUTER_API_KEY_3
+        sync: false
+      - key: NVIDIA_API_KEY
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      # Paid fallback, off by default — set only if Grok is funded and enabled.
+      - key: XAI_API_KEY
+        sync: false
+      # Custom provider (admin-added) — set only when one is configured.
+      - key: CUSTOM_PROVIDER_BASE_URL
+        sync: false
+      - key: CUSTOM_PROVIDER_API_KEY
+        sync: false
+      # LiteLLM + Supabase wiring.
+      - key: DATABASE_URL
+        sync: false
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_ANON_KEY
+        sync: false
+      # Server-side only — NEVER expose to the browser or the frontend.
+      - key: SUPABASE_SERVICE_ROLE_KEY
+        sync: false
+      # App-layer key encryption (AES-256-GCM) for keys stored in Supabase.
+      # Losing it = losing all stored keys (friends re-issue). Generate once.
+      - key: ENCRYPTION_KEY
+        generateValue: true
+      # LiteLLM master key (the one central gateway key is a virtual key
+      # derived from this; the master key itself never leaves the server).
+      - key: LITELLM_MASTER_KEY
+        generateValue: true
+      # Salt for LiteLLM's credential store. Set BEFORE the first DB write;
+      # it cannot be changed afterwards.
+      - key: LITELLM_SALT_KEY
+        generateValue: true
+      - key: STORE_MODEL_IN_DB
+        value: "true"
+      # Backend URL the admin frontend calls (set after first deploy).
+      - key: GATEWAY_API_URL
+        sync: false
+
+  - type: web
+    name: gateway-admin
+    runtime: static
+    # Plain HTML/JS, no build step. publishPath is the ./admin folder.
+    buildCommand: echo "static admin frontend, no build step"
+    staticPublishPath: ./admin
+    envVars:
+      # Baked in at build time: the public URL of lite-llm-gateway.
+      - key: VITE_API_URL
+        sync: false
