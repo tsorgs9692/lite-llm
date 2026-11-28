@@ -1,0 +1,235 @@
+# lite-llm — private, free, self-hosted API key gateway
+
+One central API key. Many upstream providers behind it. When one key
+hits its limit, the gateway falls back to the next — automatically.
+
+```
+client --(1 central key)--> lite-llm --> OpenRouter key 1 / 2 / 3
+                                     --> NVIDIA NIM
+                                     --> Gemini Flash
+                                     --> custom provider (admin-added)
+                                     --> Grok (paid, OFF by default)
+```
+
+Clients ask for a logical model (`chat`) and never learn which provider
+served the request. The admin panel (private, email + password) shows
+per-key usage, fallback events and quota — and lets the admin add keys
+and custom providers with no restart.
+
+**Private by design:** this repo is PRIVATE. It holds gateway config,
+not secrets — but the config describes whose keys are pooled, and the
+admin panel is for the owner only. Never make it public.
+
+## The free stack ($0, no card)
+
+| Layer | Choice | Free tier |
+|---|---|---|
+| Gateway engine | **LiteLLM Proxy** (pinned version + image digest — see Dockerfile) | MIT; native OpenRouter, NVIDIA NIM, Gemini, Grok + generic custom-provider path; declarative fallbacks; Admin UI; virtual keys |
+| Host | **Render Blueprint** (`render.yaml`) — 1 free web service + 1 free static site | 512 MB RAM, 750 instance-hours/month pooled (ONE service only), spins down after 15 min idle (~30–60 s wake), no card |
+| Database + Auth | **Supabase Free** (Postgres + Auth) | 500 MB DB, 50,000 Auth MAU, no card; project pauses after 1 week idle (daily health-check keeps it awake) |
+| Key storage | App-layer **AES-256-GCM** (`ENCRYPTION_KEY` in backend env only) | Supabase never sees a plaintext key |
+
+## What you actually get for free (verified 2026-11-28)
+
+| Provider | Allowance | Notes |
+|---|---|---|
+| OpenRouter × 3 accounts (1 own + 2 friends') | **50 req/day + 20 req/min per account = 150/day total** | Limit is per ACCOUNT, not per key. Resets 00:00 UTC = 05:30 IST. |
+| NVIDIA NIM (own key) | **40 req/min, no published daily cap** | The strongest free leg — the workhorse once OpenRouter is spent. |
+| Gemini Flash (own key) | **~20 req/day, ~5 req/min** (verify live in AI Studio) | Small and repeatedly cut. Reset midnight Pacific. |
+| Custom provider | Whatever that provider allows | Admin-added: name + base URL + key. |
+| Grok (xAI) | **NO free tier — prepaid only** | Disabled by default. Enable only if funded + admin toggle on. |
+
+## Setup
+
+### 1. Supabase project (new accounts for this gateway)
+
+1. Create a project at https://supabase.com (free, no card).
+2. In the SQL editor, run `supabase/migrations/001_gateway.sql`.
+   It creates `provider_keys`, `model_locks`, `usage_history`,
+   `usage_ledger`, `combos` and `admin_settings`, with RLS on and
+   **no policies for `anon`/`authenticated`** — the frontend never
+   queries these tables directly.
+3. Create the ONE admin user: Authentication → Users → Add user
+   (custom email + password). Then turn OFF **"Allow new users to
+   sign up"** (Authentication → Providers → Email). Hiding a signup
+   button is not enough — anyone with the anon key can call signup
+   directly if the toggle is on.
+4. Copy the project URL, anon key, service-role key and the
+   **session pooler** connection string
+   (`postgres://postgres.<ref>:<password>@aws-<region>.pooler.supabase.com:5432/postgres`).
+   Use the pooler, not the direct IPv6 URL and not transaction mode (:6543).
+
+### 2. Render Blueprint
+
+1. Push this repo to GitHub (private).
+2. Render Dashboard → New → Blueprint → connect the repo.
+   `render.yaml` creates both services together.
+3. Set the env vars in the Render dashboard (see `.env.example` —
+   **never commit a real `.env`**). `LITELLM_MASTER_KEY`,
+   `LITELLM_SALT_KEY` and `ENCRYPTION_KEY` are generated for you;
+   set `LITELLM_SALT_KEY` before the first DB write (it cannot be
+   changed afterwards).
+4. Set `GATEWAY_API_URL` to the deployed gateway URL, and `VITE_API_URL`
+   for the admin static site.
+
+### 3. Add keys (from the admin panel)
+
+1. Open the admin site, sign in with the Supabase admin email + password.
+2. Add each key: provider → label → paste key. The backend validates
+   it live against the provider before storing anything
+   (OpenRouter: `GET /api/v1/key`; NVIDIA: `GET /v1/models`;
+   Gemini: quota check; Grok: `GET /v1/models` — also reveals
+   whether credits exist). Invalid key → rejected, nothing stored.
+3. The key joins rotation immediately — no restart, no redeploy.
+4. The one central key is issued from LiteLLM (`/ui` → Virtual Keys,
+   or `POST /key/generate` with the master key). Clients use it as
+   `Authorization: Bearer <central-key>` with `model: "chat"`.
+
+### 4. Use it
+
+Point any OpenAI-compatible client at the gateway:
+
+```bash
+curl https://lite-llm-gateway.onrender.com/v1/chat/completions \
+  -H "Authorization: Bearer <central-key>" \
+  -H "Content-Type: application/json" \
+  -d '{"model": "chat", "messages": [{"role": "user", "content": "Hello"}]}'
+```
+
+Works with AntiGravity's custom-provider setting too (base URL +
+central key). Note: the gateway sleeps after 15 min idle on Render
+free — the first request after that takes ~30–60 s.
+
+## How fallback works
+
+See [`docs/fallback-design.md`](docs/fallback-design.md) for the full
+rules (taken from the 9Router reverse-engineering). Short version:
+
+- **Two nested loops:** all keys for ONE provider are tried before the
+  chain advances to the next provider.
+- **Fill-first, not round-robin:** OpenRouter key 1 absorbs everything
+  until it locks, then key 2, then key 3. That is normal.
+- **Error table:** 429 → exponential backoff (2 s base, 5 min cap);
+  401/402/403/404 → fixed 2 min lock; unmatched 5xx/timeout → 30 s.
+  **Request-scoped 4xx (400, context overflow, bad param) never cools
+  the key** — the chain advances, but the key stays healthy.
+- **HTTP 200 with empty content also triggers fallback** (stream is
+  peeked for real content). LiteLLM does not do this natively — the
+  router wrapper does.
+- **Cooldowns are per-model locks**, not per-account: one bad model
+  never blocks the whole key.
+- **Quota is counted by us** (`usage_ledger`): OpenRouter/NVIDIA/Gemini
+  expose no reset countdown. OpenRouter resets 05:30 IST (computed,
+  not polled).
+
+## Admin panel
+
+Single-page app in `admin/` (plain HTML/JS, no build step), served as
+the Render static site. Login via Supabase Auth (GoTrue REST, no SDK);
+the token lives in memory only. It shows overview cards, per-key usage
+with daily used/limit bars, the fallback feed, a quota page with the
+05:30 IST reset countdown, combo (fallback chain) management, a
+custom-provider form, and the paid-fallback toggle.
+
+**Status: the panel UI is written; it is UNTESTED against a live
+deployment.** Its `/api/admin/*` calls are served by the gateway's
+thin admin layer (next build step); until that exists the panel shows
+its error state. LiteLLM's own `/ui` already works today for
+models/credentials/virtual keys.
+
+## Honest risks — read before taking friends' keys
+
+### The OpenRouter pooling risk (ToS, grey area leaning against)
+
+Pooling friends' keys exists *to circumvent* OpenRouter's per-account
+use limit. The friends consented — but consent between friends is not
+permission from OpenRouter:
+
+- **§7(3)** bans creating "multiple accounts as a single user, for
+  purposes of bypassing or circumventing use limits". Three real users
+  is not literally "a single user", but the *purpose* is circumvention
+  in substance.
+- **§3.2** makes each friend liable for ALL activity under their key
+  and requires them to keep credentials confidential. Handing a key to
+  this gateway breaches that duty in spirit, and OpenRouter may
+  suspend/revoke credentials it believes are shared.
+- **§7(4)** bans reselling API access (not triggered — nothing is sold),
+  and §4.4 says credits are non-transferable between accounts.
+- OpenRouter's limits doc warns: *"Making additional accounts or API
+  keys will not affect your rate limits, as we govern capacity globally."*
+  Whether they correlate distinct accounts from one gateway IP is
+  **unverified** — treat it as a live risk, not a settled fact.
+
+**Realistic worst case:** the friends' keys (and possibly accounts)
+get suspended/revoked — not a lawsuit. Each friend can also revoke
+at any time, instantly shrinking the pool. **Tell the friends this
+plainly before taking their keys.** They stay liable for everything
+sent under their key, including prompts they never wrote.
+
+The user's own NVIDIA/Gemini/Grok keys carry no pooling issue. Even
+if the OpenRouter pool had to be dropped, the gateway still works.
+
+### Security risk of holding other people's keys
+
+This server becomes a single point of failure for 6 credentials.
+Mitigations in place: keys AES-256-GCM encrypted (never plaintext —
+9Router stores them unencrypted; we do not copy that), admin panel
+not public, TLS via Render, per-key credit limits where the provider
+offers them, no prompt/response logging by default, friends can revoke
+instantly. **Grok is the sharpest edge:** it is the only provider
+where a leaked key directly spends real money — keep a low balance /
+spend cap, and keep it behind the paid-fallback toggle.
+
+### Practical limits
+
+- Free models rotate; a gateway pinned to one `:free` model breaks
+  when it leaves the free list. Upstream 429s dominate (~25% of
+  free-model requests failed upstream in independent testing even
+  under the account limits) — key rotation cannot fix that.
+- Render free sleeps; Supabase free pauses after a week idle.
+- Gemini's free quota has been cut repeatedly — treat it as provisional.
+
+## The $10 alternative (honestly better for most people)
+
+One $10 one-time credit purchase on a single OpenRouter account raises
+that account to **1,000 free requests/day permanently** — ~7× the
+150/day from pooling 3 unfunded accounts, with zero ToS risk, zero
+friends involved and zero infrastructure. NVIDIA NIM alone (40/min,
+no daily cap) may already cover more daily volume than the whole
+OpenRouter pool. If the goal is reliable daily use rather than a $0
+experiment, do that instead.
+
+## What is NOT in this scaffold (deliberate)
+
+- The thin admin backend (`/api/admin/*`) — next step. LiteLLM's
+  own `/ui` covers models/credentials/virtual keys today.
+- The router wrapper enforcing the full error table, empty-200
+  failover and sticky round-robin — specified in
+  `docs/fallback-design.md`, to be built as a thin layer in front of
+  (or as LiteLLM Router callbacks on) the proxy.
+- RTK-style token compression, Caveman/Ponytail prompts, smart/fusion
+  combos — phase 2, only after the core gateway works.
+- Any real keys, tokens or passwords — placeholders only, everywhere.
+  `grep` the repo before every commit if you are unsure.
+
+## Repo layout
+
+```
+README.md                  this file
+litellm_config.yaml        LiteLLM Proxy config (models, fallbacks, router settings)
+render.yaml                Render Blueprint: free web service + static site
+Dockerfile                 LiteLLM container (pin exact version + digest!)
+.env.example               every variable as a placeholder (never commit .env)
+supabase/migrations/       001_gateway.sql — provider_keys, model_locks,
+                           usage_history, usage_ledger, combos, admin_settings
+admin/                     private admin SPA (config.js, index.html, app.js)
+docs/fallback-design.md    9Router-derived routing rules LiteLLM can't express
+.gitignore                 .env, node_modules, dist, *.db, ...
+```
+
+## Sources
+
+Full research report (limits, hosting, ToS quotes, provider numbers):
+`research_notes/openrouter-key-gateway-free-20261128-1033/report.md`.
+9Router reverse-engineering (fallback state machine, error table,
+cooldowns, usage bookkeeping): `.../9router-learnings.md`.
