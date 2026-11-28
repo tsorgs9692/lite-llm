@@ -12,3 +12,6 @@ __pycache__/
 *.log
 .vscode/
 .idea/
+
+# pytest cache — never commit.
+.pytest_cache/
