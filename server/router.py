@@ -17,7 +17,7 @@ The router owns everything the upstream API cannot express
     with a 45 s deadline; nothing is relayed to the client until
     real content is seen).
   * Per-model locks in Supabase (never in memory).
-  * Self-counted per-key daily quota (usage_ledger, UTC day).
+  * Self-counted per-key daily quota (usage_history, UTC day).
 
 Request flow (see ARCHITECTURE.md for the diagram):
   client -> gateway (/v1/chat/completions) -> Router.handle_chat()
