@@ -253,7 +253,7 @@ the code. Short version:
   peeked for real content before anything is relayed).
 - **Cooldowns are per-model locks**, not per-account: one bad model
   never blocks the whole key.
-- **Quota is counted by us** (`usage_ledger`): OpenRouter/NVIDIA/Gemini
+- **Quota is counted by us** (`usage_history`): OpenRouter/NVIDIA/Gemini
   expose no reset countdown. OpenRouter resets 05:30 IST (computed,
   not polled).
 
