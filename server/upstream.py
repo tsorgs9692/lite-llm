@@ -36,6 +36,15 @@ class UpstreamError(Exception):
     """
 
 
+# Largest non-streaming upstream body the gateway will buffer
+# (10 MB). Chat completions are bounded by max_tokens and are
+# kilobytes in practice; a body past this cap is truncated (the
+# JSON then fails to parse and the router treats it as an empty
+# 200 and falls back) instead of letting one pathological
+# upstream response exhaust the 512 MB Render free tier.
+MAX_BODY_BYTES = 10_000_000
+
+
 class ChatResponse:
     """One non-streaming upstream answer."""
 
@@ -123,7 +132,7 @@ class UpstreamClient:
         resp_headers = {k.lower(): v for k, v in resp.getheaders()}
         if not stream:
             try:
-                raw = resp.read()
+                raw = resp.read(MAX_BODY_BYTES)
             except (OSError, http.client.HTTPException) as exc:
                 conn.close()
                 raise UpstreamError(
