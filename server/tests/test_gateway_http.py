@@ -101,6 +101,70 @@ class TestGatewayHttp(unittest.TestCase):
         )
         self.assertEqual(status, 404)
 
+    def test_malformed_content_length_returns_400_not_500(self):
+        # A non-numeric Content-Length is a client error (400), not
+        # a server error — the old int() call raised ValueError into
+        # the generic 500 handler. urllib cannot send a malformed
+        # header, so this goes over a raw socket.
+        import socket
+
+        with socket.create_connection(("127.0.0.1", self.port), timeout=5) as sock:
+            sock.sendall(
+                b"POST /v1/chat/completions HTTP/1.1\r\n"
+                b"Host: x\r\nContent-Length: abc\r\n\r\n{}"
+            )
+            sock.settimeout(5)
+            data = b""
+            try:
+                while True:
+                    chunk = sock.recv(65536)
+                    if not chunk:
+                        break
+                    data += chunk
+            except socket.timeout:
+                pass
+        self.assertTrue(data.startswith(b"HTTP/1.1 400"), data[:60])
+
+    def test_health_ping_is_cached_for_a_few_seconds(self):
+        # /health must not turn into a Supabase call per hit: the
+        # ping result is cached for HEALTH_CACHE_S.
+        from ..gateway import HEALTH_CACHE_S
+
+        self.assertGreater(HEALTH_CACHE_S, 0)
+        calls = {"n": 0}
+
+        def counting_ping():
+            calls["n"] += 1
+            return True
+
+        gateway = self.gateway
+        gateway._health_cache = (0.0, False)
+        with mock.patch.object(gateway.supabase, "ping", counting_ping):
+            status, _ = _request(self.port, "GET", "/health")
+            self.assertEqual(status, 200)
+            status, _ = _request(self.port, "GET", "/health")
+            self.assertEqual(status, 200)
+        self.assertEqual(calls["n"], 1)
+
+    def test_chat_semaphore_exhausted_returns_503(self):
+        # With no chat slot free, a chat POST gets an immediate 503
+        # + Retry-After instead of a thread and a body buffer.
+        import threading
+
+        gateway = self.gateway
+        original = gateway._chat_semaphore
+        gateway._chat_semaphore = threading.Semaphore(0)
+        try:
+            status, body = _request(
+                self.port, "POST", "/v1/chat/completions",
+                body={"model": "chat", "messages": [{"role": "user", "content": "hi"}]},
+                timeout=5,
+            )
+            self.assertEqual(status, 503)
+            self.assertIn(b"gateway busy", body)
+        finally:
+            gateway._chat_semaphore = original
+
     def test_public_config_returns_only_public_values(self):
         # The admin panel fetches this before login so it can reach
         # GoTrue without baked-in config. It must never return a
