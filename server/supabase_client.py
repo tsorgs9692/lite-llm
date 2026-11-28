@@ -187,12 +187,25 @@ class SupabaseClient:
         except Exception:  # noqa: BLE001 — any failure means "not verified"
             return None
 
-    def count(self, table: str, *, filters: dict | None = None) -> int:
-        """Exact row count via Prefer: count=exact (Content-Range header)."""
+    def count(self, table: str, *, filters: dict | None = None, strict: bool = False) -> int:
+        """Exact row count via Prefer: count=exact (Content-Range header).
+
+        Filter values may be a list (e.g. ["gte.X", "lt.Y"]) — with
+        doseq they expand to repeated query params, which PostgREST
+        ANDs (the only way to express a two-sided range on one
+        column through this interface).
+
+        Returns 0 on any failure unless ``strict`` is set, in which
+        case the failure raises SupabaseError (callers that must
+        count correctly, like the daily-quota check, use strict and
+        fall back explicitly instead of silently reading 0).
+        """
         params: dict = {"select": "id"}
         for column, predicate in (filters or {}).items():
             params[column] = predicate
-        url = self.base_url + f"/rest/v1/{table}?" + urllib.parse.urlencode(params)
+        url = self.base_url + f"/rest/v1/{table}?" + urllib.parse.urlencode(
+            params, doseq=True
+        )
         req = urllib.request.Request(
             url,
             headers={
@@ -207,7 +220,9 @@ class SupabaseClient:
                 content_range = resp.headers.get("Content-Range", "")
                 total = content_range.rsplit("/", 1)[-1] if "/" in content_range else ""
                 return int(total) if total.isdigit() else 0
-        except (urllib.error.HTTPError, urllib.error.URLError, ValueError):
+        except (urllib.error.HTTPError, urllib.error.URLError, ValueError) as exc:
+            if strict:
+                raise SupabaseError(f"count {table} failed: {exc}") from exc
             return 0
 
     def ping(self) -> bool:
