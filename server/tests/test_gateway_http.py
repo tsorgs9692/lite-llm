@@ -1,0 +1,106 @@
+"""HTTP-level tests for the gateway server (server/gateway.py).
+
+These run the REAL ThreadingHTTPServer on a loopback port. They pin
+the 2026-11-28 Render hang: an unauthenticated POST used to be
+answered 401 WITHOUT reading the request body, leaving the bytes in
+the socket — the host's reverse proxy then hung for 30 s waiting
+for the upstream to finish reading. The gateway now reads the body
+before the auth check (and closes the connection on 401), so the
+exchange completes immediately for Content-Length and chunked
+bodies alike.
+"""
+import json
+import os
+import threading
+import unittest
+import urllib.error
+import urllib.request
+from unittest import mock
+
+from ..config import Config
+from ..gateway import Gateway, make_server
+from ..store import MemoryStore
+
+MASTER = "test-central-key-0123456789abcdef"
+ENC_HEX = "11" * 32
+
+
+def _request(port, method, path, body=None, headers=None, timeout=10):
+    data = None
+    hdrs = dict(headers or {})
+    if body is not None:
+        data = body if isinstance(body, bytes) else json.dumps(body).encode()
+        hdrs.setdefault("Content-Type", "application/json")
+    req = urllib.request.Request(
+        f"http://127.0.0.1:{port}{path}", method=method, data=data, headers=hdrs
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.status, resp.read()
+    except urllib.error.HTTPError as exc:
+        return exc.code, exc.read()
+
+
+class TestGatewayHttp(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        env = {
+            "ENCRYPTION_KEY": ENC_HEX,
+            "LITELLM_MASTER_KEY": MASTER,
+            "PORT": "0",  # unused: make_server binds its own port below
+        }
+        cls._patch = mock.patch.dict(os.environ, env, clear=False)
+        cls._patch.start()
+        config = Config(require_secrets=False)
+        cls.gateway = Gateway(config, MemoryStore())
+        cls.server = make_server(cls.gateway)
+        # PORT=0 above: the OS picked an ephemeral port at bind time.
+        cls.port = cls.server.server_address[1]
+        cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
+        cls.thread.start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+        cls._patch.stop()
+
+    def test_health_200(self):
+        status, body = _request(self.port, "GET", "/health")
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["status"], "ok")
+
+    def test_unauthenticated_post_returns_401_fast(self):
+        # Must NOT hang: the body is read before the auth check.
+        status, body = _request(
+            self.port, "POST", "/v1/chat/completions",
+            body={"model": "chat", "messages": [{"role": "user", "content": "hi"}]},
+            timeout=5,
+        )
+        self.assertEqual(status, 401)
+        self.assertIn(b"invalid or missing central API key", body)
+
+    def test_unauthenticated_chunked_post_returns_401_fast(self):
+        # Chunked bodies have no Content-Length; the gateway reads
+        # the chunks, then 401s. Previously the chunk-size line was
+        # parsed as a garbage request (400 in the log) and proxies hung.
+        status, body = _request(
+            self.port, "POST", "/v1/chat/completions",
+            body=b'3c\r\n{"model":"chat","messages":[{"role":"user","content":"hi"}]}\r\n0\r\n\r\n',
+            headers={"Transfer-Encoding": "chunked"},
+            timeout=5,
+        )
+        self.assertEqual(status, 401)
+
+    def test_authenticated_unknown_model_404(self):
+        status, _ = _request(
+            self.port, "POST", "/v1/chat/completions",
+            body={"model": "chat", "messages": [{"role": "user", "content": "hi"}]},
+            headers={"Authorization": f"Bearer {MASTER}"},
+            timeout=5,
+        )
+        self.assertEqual(status, 404)
+
+
+if __name__ == "__main__":
+    unittest.main()

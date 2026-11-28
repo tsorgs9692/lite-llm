@@ -45,6 +45,12 @@ from .upstream import UpstreamClient
 
 log = logging.getLogger("lite-llm.gateway")
 
+# Largest chat request body the gateway will read (10 MB). A body
+# over this is rejected with 413 without being read. This bounds
+# the memory an unauthenticated client can make the server
+# allocate by claiming a huge Content-Length.
+MAX_BODY_BYTES = 10_000_000
+
 
 class Gateway:
     """Wires the store, router, admin API and upstream client together."""
@@ -158,8 +164,38 @@ def make_handler(gateway: Gateway):
             return {}
 
         def _read_body(self) -> bytes:
+            self._body_too_large = False
+            if (self.headers.get("Transfer-Encoding") or "").lower() == "chunked":
+                return self._read_chunked_body()
             length = int(self.headers.get("Content-Length") or 0)
             return self.rfile.read(length) if length > 0 else b""
+
+        def _read_chunked_body(self) -> bytes:
+            """Read a chunked request body (some clients stream it).
+            Stops at MAX_BODY_BYTES and flags the overrun so the
+            caller can reject it instead of acting on a partial body.
+            """
+            parts: list[bytes] = []
+            total = 0
+            while True:
+                line = self.rfile.readline(65536).strip()
+                try:
+                    size = int(line.split(b";")[0], 16)
+                except ValueError:
+                    return b"".join(parts)
+                if size == 0:
+                    # Trailing headers, if any, up to the blank line.
+                    while True:
+                        trailer = self.rfile.readline(65536)
+                        if trailer in (b"\r\n", b"\n", b""):
+                            break
+                    return b"".join(parts)
+                total += size
+                if total > MAX_BODY_BYTES:
+                    self._body_too_large = True
+                    return b"".join(parts)
+                parts.append(self.rfile.read(size))
+                self.rfile.read(2)  # trailing CRLF after each chunk
 
         # -- routing ----------------------------------------------------------
         def do_GET(self):  # noqa: N802 — stdlib name
@@ -230,12 +266,37 @@ def make_handler(gateway: Gateway):
             self._send_bytes(status, headers, body)
 
         def _chat(self) -> None:
+            # Read the body BEFORE the auth check. Responding to a
+            # POST without consuming its body leaves the bytes in the
+            # socket, and the host's reverse proxy then hangs waiting
+            # for the upstream to finish reading — observed live on
+            # Render: an unauthenticated POST timed out after 30 s
+            # instead of returning 401. A body over the cap is
+            # rejected unread (413) and the connection is closed.
+            length = int(self.headers.get("Content-Length") or 0)
+            if length > MAX_BODY_BYTES:
+                self.close_connection = True
+                self._send_json(
+                    413, {"error": {"message": "request body too large", "code": 413}}
+                )
+                return
+            raw = self._read_body()
+            if getattr(self, "_body_too_large", False):
+                self.close_connection = True
+                self._send_json(
+                    413, {"error": {"message": "request body too large", "code": 413}}
+                )
+                return
             token = gateway._bearer_token(self.headers)
             if not gateway._client_key_valid(token):
+                # Belt and braces for chunked bodies (no
+                # Content-Length, so _read_body read nothing):
+                # close the connection so the proxy does not wait
+                # for the unread body.
+                self.close_connection = True
                 status, headers, body = gateway._unauthorized()
                 self._send_bytes(status, headers, body)
                 return
-            raw = self._read_body()
             try:
                 payload = json.loads(raw.decode("utf-8"))
             except (json.JSONDecodeError, UnicodeDecodeError):
@@ -269,6 +330,9 @@ def make_handler(gateway: Gateway):
         def _models(self) -> None:
             token = gateway._bearer_token(self.headers)
             if not gateway._client_key_valid(token):
+                # A GET normally has no body, but if one arrives
+                # unread the proxy can hang the same way as _chat.
+                self.close_connection = True
                 status, headers, body = gateway._unauthorized()
                 self._send_bytes(status, headers, body)
                 return
