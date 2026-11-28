@@ -51,7 +51,7 @@ from .error_rules import (
 from .locks import backoff_ms, format_retry_after, is_locked, lock_duration_ms, lock_until
 from .providers import PROVIDERS, resolve_chat_endpoint
 from .quota import is_exhausted, utc_today
-from .store import Store, utc_today as store_utc_today
+from .store import Store, StoreError, utc_today as store_utc_today
 from .upstream import ChatResponse, UpstreamClient, UpstreamError
 
 log = logging.getLogger("lite-llm.router")
@@ -165,7 +165,10 @@ class Router:
         else:
             next_index, next_uses = index, uses
         settings[name] = {"index": next_index, "uses": next_uses}
-        self.store.set_setting("combo_rotation", settings)
+        self._best_effort(
+            "set_setting",
+            lambda: self.store.set_setting("combo_rotation", settings),
+        )
         return steps[index:] + steps[:index]
 
     # -- outer loop ---------------------------------------------------------
@@ -218,7 +221,14 @@ class Router:
     def _earliest_retry_after(self) -> datetime | None:
         earliest = None
         now = datetime.now(UTC)
-        for lock in self.store.list_locks():
+        try:
+            locks = self.store.list_locks()
+        except StoreError as exc:
+            # Fail open: without lock data there is no Retry-After
+            # to report; the 503 still goes out.
+            log.warning("bookkeeping earliest-retry-after failed: %s", exc)
+            return None
+        for lock in locks:
             until = lock.get("locked_until")
             if not until:
                 continue
@@ -548,6 +558,21 @@ class Router:
         )
 
     # -- success / failure bookkeeping --------------------------------------
+    def _best_effort(self, label: str, fn) -> None:
+        """Run one bookkeeping store call. Usage rows, lock rows and
+        key patches are observability — a Supabase blip while
+        writing one must never fail the client request (the row is
+        lost, the answer is not). Observed live 2026-11-28: a
+        dropped PostgREST connection inside record_usage turned an
+        already-successful upstream answer into a dropped client
+        connection. Routing READS (combo, keys, locks, quota) are
+        NOT best-effort: without them there is nothing to route to,
+        so those still raise and the request answers 500."""
+        try:
+            fn()
+        except StoreError as exc:
+            log.warning("bookkeeping %s failed, continuing: %s", label, exc)
+
     def _record_success(
         self, provider: str, model: str, key: dict, body: dict, response: ChatResponse
     ) -> None:
@@ -573,35 +598,44 @@ class Router:
         usage: dict, estimated: bool, status: int,
     ) -> None:
         now = datetime.now(UTC).isoformat()
-        self.store.record_usage(
-            {
-                "created_at": now,
-                "provider": provider,
-                "model": model,
-                "provider_key_id": key.get("id"),
-                "endpoint": "/v1/chat/completions",
-                "prompt_tokens": usage.get("prompt_tokens"),
-                "completion_tokens": usage.get("completion_tokens"),
-                "cached_tokens": usage.get("cached_tokens"),
-                "cost_usd": 0,
-                "status_code": status,
-                "error_type": None,
-                "estimated": estimated,
-            }
+        self._best_effort(
+            "record_usage",
+            lambda: self.store.record_usage(
+                {
+                    "created_at": now,
+                    "provider": provider,
+                    "model": model,
+                    "provider_key_id": key.get("id"),
+                    "endpoint": "/v1/chat/completions",
+                    "prompt_tokens": usage.get("prompt_tokens"),
+                    "completion_tokens": usage.get("completion_tokens"),
+                    "cached_tokens": usage.get("cached_tokens"),
+                    "cost_usd": 0,
+                    "status_code": status,
+                    "error_type": None,
+                    "estimated": estimated,
+                }
+            ),
         )
         # Success clears this model's lock and resets backoff.
-        self.store.delete_lock(provider, model, str(key.get("id")))
-        self.store.update_key(
-            str(key["id"]),
-            {
-                "backoff_level": 0,
-                "last_used_at": now,
-                "consecutive_use_count": (key.get("consecutive_use_count") or 0) + 1,
-                "test_status": "active",
-                "last_error": None,
-                "error_code": None,
-                "status": "active",
-            },
+        self._best_effort(
+            "delete_lock",
+            lambda: self.store.delete_lock(provider, model, str(key.get("id"))),
+        )
+        self._best_effort(
+            "update_key",
+            lambda: self.store.update_key(
+                str(key["id"]),
+                {
+                    "backoff_level": 0,
+                    "last_used_at": now,
+                    "consecutive_use_count": (key.get("consecutive_use_count") or 0) + 1,
+                    "test_status": "active",
+                    "last_error": None,
+                    "error_code": None,
+                    "status": "active",
+                },
+            ),
         )
 
     def _record_failure(
@@ -609,21 +643,24 @@ class Router:
         error_text: str, *, classification: Classification | None, error_type: str | None,
     ) -> None:
         now = datetime.now(UTC).isoformat()
-        self.store.record_usage(
-            {
-                "created_at": now,
-                "provider": provider,
-                "model": model,
-                "provider_key_id": key.get("id"),
-                "endpoint": "/v1/chat/completions",
-                "prompt_tokens": None,
-                "completion_tokens": None,
-                "cached_tokens": None,
-                "cost_usd": 0,
-                "status_code": status,
-                "error_type": error_type,
-                "estimated": False,
-            }
+        self._best_effort(
+            "record_usage",
+            lambda: self.store.record_usage(
+                {
+                    "created_at": now,
+                    "provider": provider,
+                    "model": model,
+                    "provider_key_id": key.get("id"),
+                    "endpoint": "/v1/chat/completions",
+                    "prompt_tokens": None,
+                    "completion_tokens": None,
+                    "cached_tokens": None,
+                    "cost_usd": 0,
+                    "status_code": status,
+                    "error_type": error_type,
+                    "estimated": False,
+                }
+            ),
         )
         patch: dict = {
             "last_error": (error_text or "")[:200],
@@ -634,7 +671,9 @@ class Router:
             patch["backoff_level"] = min((key.get("backoff_level") or 0) + 1, 15)
         if is_daily_cap_error(error_text):
             patch["status"] = "cooldown"
-        self.store.update_key(str(key["id"]), patch)
+        self._best_effort(
+            "update_key", lambda: self.store.update_key(str(key["id"]), patch)
+        )
 
     def _apply_failure(
         self, provider: str, model: str, key: dict, body: dict,
@@ -659,15 +698,18 @@ class Router:
     ) -> None:
         until = lock_until(duration_ms)
         level = backoff_level if backoff_level is not None else (key.get("backoff_level") or 0)
-        self.store.upsert_lock(
-            {
-                "provider": provider,
-                "model": model,
-                "provider_key_id": key.get("id"),
-                "locked_until": until.isoformat(),
-                "backoff_level": level,
-                "reason": reason[:200],
-            }
+        self._best_effort(
+            "upsert_lock",
+            lambda: self.store.upsert_lock(
+                {
+                    "provider": provider,
+                    "model": model,
+                    "provider_key_id": key.get("id"),
+                    "locked_until": until.isoformat(),
+                    "backoff_level": level,
+                    "reason": reason[:200],
+                }
+            ),
         )
 
     # -- result helpers -------------------------------------------------------

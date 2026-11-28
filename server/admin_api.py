@@ -326,6 +326,18 @@ class AdminAPI:
         base_url = meta.get("base_url") if isinstance(meta, dict) else None
         result = validate_key(key["provider"], plaintext, base_url=base_url)
         status = "active" if result.ok else "unavailable"
+        if result.ok and key["provider"] == "openrouter" and result.daily_limit is not None:
+            # Self-heal: validate_key used to read data.limit (the
+            # key's USD credit cap — onboarding keys ship with
+            # $100) as the daily request limit, so keys added
+            # before the 2026-11-28 fix store a wrong daily_limit
+            # (e.g. 100). Every Test/Verify re-reads the real
+            # ceiling from free_model_daily_requests.limit and
+            # corrects the row. Only OpenRouter's validate reads a
+            # live limit; other providers keep their stored value.
+            self._patch_key_tolerant(
+                key_id, {"daily_limit": result.daily_limit}
+            )
         if result.ok:
             discovery = self._discover_and_store(
                 key_id, key["provider"], plaintext, base_url
@@ -350,6 +362,7 @@ class AdminAPI:
             "test_status": status,
             "message": result.message,
             "discovery": discovery,
+            "daily_limit": result.daily_limit if result.ok else None,
         }
 
     # -- dispatch ---------------------------------------------------------
@@ -691,6 +704,7 @@ class AdminAPI:
             "last_tested_at": now,
             "message": check["message"],
             "discovery": check["discovery"],
+            "daily_limit": check.get("daily_limit"),
         }
 
     def verify_key(self, key_id: str) -> dict:

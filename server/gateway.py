@@ -57,7 +57,7 @@ from .config import Config
 from .render_sync import RenderSync
 from .router import Router
 from .store import Store, StoreError
-from .upstream import UpstreamClient
+from .upstream import UpstreamClient, UpstreamError
 
 log = logging.getLogger("lite-llm.gateway")
 
@@ -217,6 +217,7 @@ def make_handler(gateway: Gateway):
             headers = {"Content-Type": "application/json", "Content-Length": str(len(body))}
             if extra:
                 headers.update(extra)
+            self._response_started = True
             self.send_response(status)
             for key, value in headers.items():
                 self.send_header(key, value)
@@ -224,6 +225,7 @@ def make_handler(gateway: Gateway):
             self.wfile.write(body)
 
         def _send_bytes(self, status: int, headers: dict, body: bytes) -> None:
+            self._response_started = True
             self.send_response(status)
             for key, value in headers.items():
                 self.send_header(key, value)
@@ -303,6 +305,14 @@ def make_handler(gateway: Gateway):
 
         def _handle(self, method: str) -> None:
             started = time.monotonic()
+            # Per-request: set by _send_json/_send_bytes/the stream
+            # branch the moment response bytes start. A reset that
+            # arrives BEFORE any response started may have come from
+            # INSIDE the handler (an upstream/store client raising
+            # http.client.RemoteDisconnected, which subclasses
+            # ConnectionResetError) — it must not be mistaken for a
+            # client that went away.
+            self._response_started = False
             parsed = urllib.parse.urlparse(self.path)
             path = parsed.path
             query = urllib.parse.parse_qs(parsed.query)
@@ -320,7 +330,27 @@ def make_handler(gateway: Gateway):
                 else:
                     self._send_json(404, {"error": {"message": "not found", "code": 404}})
             except (BrokenPipeError, ConnectionResetError):
-                log.info("client disconnected during %s %s", method, path)
+                if self._response_started:
+                    # The client went away while the response was
+                    # being written — nothing left to send to.
+                    log.info("client disconnected during %s %s", method, path)
+                else:
+                    # No response bytes went out yet, so this reset
+                    # may be handler logic, not the client: try a
+                    # 500. If the client is really gone the write
+                    # fails silently (same as before); if it was
+                    # handler logic the client gets a proper 500
+                    # instead of a dropped connection.
+                    try:
+                        self._send_json(
+                            500, {"error": {"message": "internal error", "code": 500}}
+                        )
+                    except (BrokenPipeError, ConnectionResetError):
+                        log.info("client disconnected during %s %s", method, path)
+                    else:
+                        log.exception(
+                            "handler error on %s %s (answered 500)", method, path
+                        )
             except _BadRequest as exc:
                 log.info("bad request on %s %s: %s", method, path, exc)
                 try:
@@ -331,10 +361,14 @@ def make_handler(gateway: Gateway):
                     pass
             except Exception:  # noqa: BLE001 — never crash the server on a request
                 log.exception("unhandled error on %s %s", method, path)
-                try:
-                    self._send_json(500, {"error": {"message": "internal error", "code": 500}})
-                except (BrokenPipeError, ConnectionResetError):
-                    pass
+                if not self._response_started:
+                    # A 500 is only possible before the response
+                    # started; mid-stream it would write a second
+                    # status line into the chunked body.
+                    try:
+                        self._send_json(500, {"error": {"message": "internal error", "code": 500}})
+                    except (BrokenPipeError, ConnectionResetError):
+                        pass
             finally:
                 log.info(
                     "%s %s -> %.0f ms", method, path, (time.monotonic() - started) * 1000
@@ -452,6 +486,7 @@ def make_handler(gateway: Gateway):
                 return
             result = gateway.router.handle_chat(payload)
             if result.stream is not None:
+                self._response_started = True
                 self.send_response(result.status)
                 for key, value in result.headers.items():
                     self.send_header(key, value)
@@ -469,6 +504,18 @@ def make_handler(gateway: Gateway):
                     self.wfile.flush()
                 except (BrokenPipeError, ConnectionResetError):
                     log.info("client disconnected mid-stream")
+                except UpstreamError as exc:
+                    # Upstream dropped mid-stream: end the chunked
+                    # body cleanly so the client sees a well-formed
+                    # (short) stream instead of a hung connection.
+                    # Fallback cannot run mid-stream — headers and
+                    # first chunks already went out.
+                    log.warning("upstream dropped mid-stream: %s", exc)
+                    try:
+                        self.wfile.write(b"0\r\n\r\n")
+                        self.wfile.flush()
+                    except (BrokenPipeError, ConnectionResetError):
+                        pass
                 return
             self._send_bytes(result.status, result.headers, result.body or b"")
 

@@ -9,6 +9,7 @@ before the auth check (and closes the connection on 401), so the
 exchange completes immediately for Content-Length and chunked
 bodies alike.
 """
+import http.client
 import json
 import os
 import threading
@@ -226,6 +227,38 @@ class TestGatewayHttp(unittest.TestCase):
             for row in list(store.list_keys(active_only=False)):
                 store.delete_key(str(row["id"]))
             store.combos.clear()
+
+    def test_handler_logic_connection_reset_answers_500_not_dropped(self):
+        """A RemoteDisconnected raised INSIDE the handler (a store /
+        upstream client resetting, as PostgREST did live on
+        2026-11-28) must answer 500 JSON — not silently drop the
+        connection. RemoteDisconnected subclasses
+        ConnectionResetError, which the handler used to mistake for
+        a client that went away: the request died with no response
+        at all. A dropped connection here fails the test outright
+        (urllib raises RemoteDisconnected instead of returning)."""
+        class ResettingStore(MemoryStore):
+            def list_combos(self):
+                raise http.client.RemoteDisconnected(
+                    "Remote end closed connection without response"
+                )
+
+        config = Config(require_secrets=False)
+        gateway = Gateway(config, ResettingStore())
+        server = make_server(gateway)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            status, body = _request(
+                port, "GET", "/v1/models", timeout=5,
+                headers={"Authorization": f"Bearer {MASTER}"},
+            )
+        finally:
+            server.shutdown()
+            server.server_close()
+        self.assertEqual(status, 500)
+        self.assertIn(b"internal error", body)
 
 
 if __name__ == "__main__":

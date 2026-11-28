@@ -15,8 +15,14 @@ through their OpenAI-compatible endpoint — Gemini's is
 root; the native root is only used for live key validation.
 
 Validation endpoints (research report §3/§6.5):
-  * OpenRouter: GET https://openrouter.ai/api/v1/key — returns the
-    key's own usage/limit counters.
+  * OpenRouter: GET https://openrouter.ai/api/v1/key — returns
+    the key's credit usage/limit (USD) AND the free-model daily
+    request counter (``free_model_daily_requests`` {used, limit,
+    remaining}). Only the latter is a request cap: ``data.limit``
+    is a dollar spending cap (onboarding keys ship with $100),
+    never a daily request limit — reading it as one stored 100
+    for a key whose real ceiling is 50 (fixed 2026-11-28).
+    Source: https://openrouter.ai/docs/api_reference/limits
   * NVIDIA NIM: GET https://integrate.api.nvidia.com/v1/models
   * Gemini: GET https://generativelanguage.googleapis.com/v1beta/models
     (key in the x-goog-api-key header)
@@ -187,11 +193,24 @@ def validate_key(
 
     daily_limit = entry.get("daily_limit")
     if provider == "openrouter":
-        # GET /api/v1/key returns {"data": {"limit": ..., "usage": ...}}.
+        # GET /api/v1/key returns {"data": {...}} with THREE
+        # different numbers — do not confuse them:
+        #   * data.limit — the key's CREDIT limit in USD, a
+        #     spending cap on paid models (onboarding keys ship
+        #     with $100). It is NOT a request cap.
+        #   * data.rate_limit.requests — the burst rate limit per
+        #     interval (e.g. 20 per 10s). Also not the daily cap.
+        #   * data.free_model_daily_requests.limit — the daily
+        #     free-model request ceiling (50/day, or 1,000/day
+        #     once the account has bought >= $10 of credits in
+        #     its lifetime). THIS is the daily_limit.
+        # Absent/invalid -> fall back to the entry default (50).
+        # Source: https://openrouter.ai/docs/api_reference/limits
         try:
             data = json.loads(payload).get("data") or {}
-            if isinstance(data.get("limit"), (int, float)):
-                daily_limit = int(data["limit"])
+            counter = data.get("free_model_daily_requests") or {}
+            if isinstance(counter.get("limit"), (int, float)):
+                daily_limit = int(counter["limit"])
         except (json.JSONDecodeError, AttributeError):
             pass
     return ValidationResult(True, "key is valid", daily_limit=daily_limit)

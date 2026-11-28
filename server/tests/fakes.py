@@ -98,9 +98,11 @@ class FakeSupabase:
         return True
 
 
-def seeded_store() -> MemoryStore:
-    """A MemoryStore with the default 'chat' combo and one admin."""
-    store = MemoryStore()
+def seeded_store(store: MemoryStore | None = None) -> MemoryStore:
+    """A MemoryStore with the default 'chat' combo and one admin.
+    Pass a store (e.g. a failing-bookkeeping subclass) to seed it
+    instead of a fresh MemoryStore."""
+    store = store if store is not None else MemoryStore()
     store.upsert_combo(
         {
             "name": "chat",

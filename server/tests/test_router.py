@@ -8,6 +8,7 @@ request-scoped 4xx never cooling, all-exhausted 503, daily quota.
 import unittest
 
 from ..router import Router
+from ..store import MemoryStore, StoreError
 from .fakes import (
     FakeUpstream,
     TEST_ENCRYPTION_KEY,
@@ -281,6 +282,60 @@ class TestStreamingAndUsage(unittest.TestCase):
         result = _router(store, fake).handle_chat(_payload(model="paid-test"))
         self.assertEqual(result.status, 200)
         self.assertEqual([c[0] for c in fake.calls], ["or-1"])
+
+
+class _FailingBookkeepingStore(MemoryStore):
+    """A MemoryStore whose bookkeeping writes fail once armed, like
+    a Supabase blip mid-request: usage rows, lock rows and lock
+    deletes raise StoreError. Routing reads and key patches still
+    work — the router must answer the client anyway (the row is
+    lost, the answer is not). Live 2026-11-28: a dropped
+    PostgREST connection inside record_usage turned an
+    already-successful upstream answer into a dropped client
+    connection."""
+
+    def __init__(self):
+        super().__init__()
+        self.fail_bookkeeping = False
+
+    def record_usage(self, row):
+        if self.fail_bookkeeping:
+            raise StoreError("simulated Supabase blip")
+        return super().record_usage(row)
+
+    def upsert_lock(self, row):
+        if self.fail_bookkeeping:
+            raise StoreError("simulated Supabase blip")
+        return super().upsert_lock(row)
+
+    def delete_lock(self, provider, model, key_id):
+        if self.fail_bookkeeping:
+            raise StoreError("simulated Supabase blip")
+        return super().delete_lock(provider, model, key_id)
+
+
+class TestBookkeepingFailure(unittest.TestCase):
+    def test_success_still_answers_when_record_usage_fails(self):
+        store = seeded_store(_FailingBookkeepingStore())
+        _three_keys(store)
+        fake = FakeUpstream()
+        fake.set_json("or-1", 200, ok_completion("hello"))
+        store.fail_bookkeeping = True
+        result = _router(store, fake).handle_chat(_payload())
+        self.assertEqual(result.status, 200)
+        self.assertIn(b"hello", result.body)
+
+    def test_fallback_still_proceeds_when_lock_write_fails(self):
+        store = seeded_store(_FailingBookkeepingStore())
+        _three_keys(store)
+        fake = FakeUpstream()
+        fake.set_error("or-1", 429, "rate limit")
+        fake.set_json("or-2", 200, ok_completion("from key 2"))
+        store.fail_bookkeeping = True
+        result = _router(store, fake).handle_chat(_payload())
+        self.assertEqual(result.status, 200)
+        self.assertIn(b"from key 2", result.body)
+        self.assertEqual([c[0] for c in fake.calls], ["or-1", "or-2"])
 
 
 if __name__ == "__main__":

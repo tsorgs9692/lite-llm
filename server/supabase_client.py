@@ -19,7 +19,9 @@ the ledger is a rebuildable aggregate).
 """
 from __future__ import annotations
 
+import http.client
 import json
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -31,6 +33,39 @@ class SupabaseError(Exception):
     def __init__(self, message: str, status: int | None = None) -> None:
         super().__init__(message)
         self.status = status
+
+
+# A chat request makes ~17 sequential PostgREST calls (auth touch,
+# combo, settings, locks, keys, daily counts, then usage/lock
+# bookkeeping). The PostgREST edge intermittently resets a
+# connection mid-call (observed live 2026-11-28: roughly 40% of
+# chat requests died this way). Two things follow:
+#
+#  * Every transport failure must arrive as a SupabaseError, never
+#    as a raw http.client exception. urllib raises
+#    http.client.RemoteDisconnected / BadStatusLine / IncompleteRead
+#    straight out of getresponse()/read() — none of them is a
+#    URLError, so the old code let them escape the store layer.
+#    One of them (RemoteDisconnected) subclasses
+#    ConnectionResetError, which the gateway's handler mistook for
+#    a client disconnect and silently dropped the request for.
+#  * Reads are retried (idempotent — a GET that never answered can
+#    simply run again). Writes are NOT retried: a lost response
+#    after a committed write would double-apply on retry
+#    (e.g. two usage_history rows for one request).
+_READ_RETRIES = 2
+_READ_RETRY_DELAYS_S = (0.2, 0.5)
+
+
+def _is_transport_error(exc: BaseException) -> bool:
+    """True for failures below HTTP: DNS/connect errors, timeouts,
+    and connections the edge reset mid-response. HTTPError is NOT
+    one — it carries a real PostgREST response (4xx/5xx) and must
+    never be retried."""
+    return isinstance(
+        exc,
+        (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError),
+    )
 
 
 class SupabaseClient:
@@ -74,16 +109,33 @@ class SupabaseClient:
         if body is not None:
             data = json.dumps(body).encode("utf-8")
         req = urllib.request.Request(url, data=data, headers=req_headers, method=method)
-        try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                raw = resp.read()
-        except urllib.error.HTTPError as exc:
-            detail = exc.read().decode("utf-8", "replace")[:500]
-            raise SupabaseError(
-                f"{method} {path} -> HTTP {exc.code}: {detail}", status=exc.code
-            ) from exc
-        except urllib.error.URLError as exc:
-            raise SupabaseError(f"{method} {path} -> network error: {exc}") from exc
+        # Reads retry on transport errors (see _is_transport_error);
+        # writes run once — retrying a write whose response was lost
+        # after commit would double-apply it.
+        attempts = 1 + _READ_RETRIES if method == "GET" else 1
+        raw: bytes | None = None
+        for attempt in range(attempts):
+            try:
+                with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                    raw = resp.read()
+                break
+            except urllib.error.HTTPError as exc:
+                # A real PostgREST response (4xx/5xx): never retry.
+                detail = exc.read().decode("utf-8", "replace")[:500]
+                raise SupabaseError(
+                    f"{method} {path} -> HTTP {exc.code}: {detail}", status=exc.code
+                ) from exc
+            except Exception as exc:
+                # Transport failure (reset connection, timeout, DNS):
+                # retry a read, else surface as SupabaseError so the
+                # store layer's fail-open paths apply instead of a
+                # raw http.client exception escaping the request.
+                if not _is_transport_error(exc):
+                    raise
+                if attempt < attempts - 1:
+                    time.sleep(_READ_RETRY_DELAYS_S[attempt])
+                    continue
+                raise SupabaseError(f"{method} {path} -> network error: {exc}") from exc
         if not raw:
             return None
         try:
@@ -215,15 +267,32 @@ class SupabaseClient:
             },
             method="GET",
         )
-        try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                content_range = resp.headers.get("Content-Range", "")
+        # A GET: retry transport errors (see _request); a real HTTP
+        # response or a malformed count is answered once.
+        for attempt in range(1 + _READ_RETRIES):
+            try:
+                with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                    content_range = resp.headers.get("Content-Range", "")
                 total = content_range.rsplit("/", 1)[-1] if "/" in content_range else ""
                 return int(total) if total.isdigit() else 0
-        except (urllib.error.HTTPError, urllib.error.URLError, ValueError) as exc:
-            if strict:
-                raise SupabaseError(f"count {table} failed: {exc}") from exc
-            return 0
+            except urllib.error.HTTPError as exc:
+                if strict:
+                    raise SupabaseError(f"count {table} failed: {exc}") from exc
+                return 0
+            except ValueError as exc:
+                if strict:
+                    raise SupabaseError(f"count {table} failed: {exc}") from exc
+                return 0
+            except Exception as exc:
+                if not _is_transport_error(exc):
+                    raise
+                if attempt < _READ_RETRIES:
+                    time.sleep(_READ_RETRY_DELAYS_S[attempt])
+                    continue
+                if strict:
+                    raise SupabaseError(f"count {table} failed: {exc}") from exc
+                return 0
+        return 0  # unreachable; the loop always returns or raises
 
     def ping(self) -> bool:
         """Cheap liveness check: can we reach PostgREST at all?"""
