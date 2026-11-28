@@ -17,13 +17,15 @@ Bytea handling: PostgREST represents bytea as a hex string
 always see ``bytes`` for encrypted keys.
 
 Usage bookkeeping (9Router §3.5, adapted): usage_history is the
-source of truth; usage_ledger is a rebuildable daily aggregate.
-record_usage() writes (1) the per-request row, (2) the daily
-upsert, (3) a lifetime counter in admin_settings. PostgREST cannot
-do all three in one transaction, so the writes are sequential and
-ordered: if the process dies between (1) and (2), the ledger is
-stale but daily_used() falls back to counting usage_history for the
-UTC day, so the panel self-heals on the next read.
+source of truth; usage_ledger is a last-write snapshot, NOT an
+aggregate — PostgREST's merge-duplicates upsert overwrites the
+conflicting row, so its ``requests`` column is reset to 1 on
+every write and must never be read as a total (2026-11-28 audit).
+``daily_used()`` and ``usage_summary()`` therefore count and
+aggregate usage_history directly. PostgREST cannot do all three
+writes in one transaction, so they are sequential and ordered:
+if the process dies between (1) and (2), the ledger is stale but
+nothing that counts reads it.
 """
 from __future__ import annotations
 
@@ -361,7 +363,19 @@ class SupabaseStore(Store):
 
     # -- usage ----------------------------------------------------------
     def record_usage(self, row):
-        """Triple write: history row, daily ledger upsert, lifetime counter."""
+        """Triple write: history row, daily ledger upsert, lifetime counter.
+
+        NOTE (2026-11-28 audit): the ledger upsert below CANNOT
+        increment — PostgREST ``resolution=merge-duplicates``
+        OVERWRITES the conflicting row with the new values, so
+        ``requests`` is reset to 1 on every write and the ledger is
+        a last-write snapshot, NOT an aggregate. Nothing may count
+        from it: ``daily_used()`` and ``usage_summary()`` read
+        ``usage_history`` (one row per request — the source of
+        truth) instead. The ledger write is kept only so the
+        Database browser still shows recent per-key activity; its
+        ``requests``/token columns must not be read as totals.
+        """
         history = dict(row)
         history.pop("id", None)
         self._wrap(lambda: self.client.insert("usage_history", history))
@@ -377,10 +391,6 @@ class SupabaseStore(Store):
             "cached_tokens": row.get("cached_tokens") or 0,
             "cost_usd": row.get("cost_usd") or 0,
         }
-        # Merge-duplicates upsert cannot increment; the ledger is
-        # reconciled from usage_history (see daily_used fallback), so a
-        # racing upsert can only under-count by one — acceptable here,
-        # and the admin panel reads the ledger first, history second.
         self._wrap(
             lambda: self.client.upsert(
                 "usage_ledger",
@@ -395,20 +405,38 @@ class SupabaseStore(Store):
         )
 
     def daily_used(self, key_id, day):
-        rows = self._wrap(
-            lambda: self.client.select(
-                "usage_ledger",
-                filters={
-                    "provider_key_id": f"eq.{key_id}",
-                    "date": f"eq.{day.isoformat()}",
-                },
-                columns="requests",
+        """Requests one key made on one UTC day, counted from
+        ``usage_history`` (one row per request).
+
+        The ledger cannot answer this: its merge-duplicates upsert
+        overwrites ``requests`` to 1 on every write (see
+        record_usage). The count endpoint returns the exact total
+        without fetching rows. On a count failure, fall back to
+        fetching the day's rows and counting in Python; if that
+        also fails, fail OPEN (return 0 — try the key; the
+        provider's daily-cap 429 is the backstop, and a wrong 0
+        must never 500 a chat request).
+        """
+        try:
+            return self._wrap(
+                lambda: self.client.count(
+                    "usage_history",
+                    filters={
+                        "provider_key_id": f"eq.{key_id}",
+                        "created_at": [
+                            f"gte.{_utc_day_start(day)}",
+                            f"lt.{_utc_day_end(day)}",
+                        ],
+                    },
+                    strict=True,
+                )
             )
-        )
-        if rows:
-            return sum(int(r.get("requests") or 0) for r in rows)
-        # Ledger missing/stale: count the source of truth instead.
-        return self._count_history(key_id, day)
+        except StoreError:
+            pass
+        try:
+            return self._count_history(key_id, day)
+        except StoreError:
+            return 0
 
     def _count_history(self, key_id, day):
         # PostgREST has no AND across two predicates on one column via
@@ -467,18 +495,59 @@ class SupabaseStore(Store):
         return None
 
     def usage_summary(self, start, end):
+        """Daily aggregates for [start, end], built from
+        ``usage_history`` (one row per request) — the ledger's
+        merge-duplicates upsert overwrites ``requests`` to 1, so
+        its totals are wrong (see record_usage). Returns rows in
+        the ledger's shape: date, provider, model,
+        provider_key_id, requests, tokens_in, tokens_out,
+        cached_tokens, cost_usd — newest date first. Bounded by
+        the 5000-row fetch; at this gateway's volume that covers
+        months of history."""
         rows = self._wrap(
             lambda: self.client.select(
-                "usage_ledger",
-                filters={
-                    "date": f"gte.{start.isoformat()}",
-                },
-                order="date.desc",
+                "usage_history",
+                filters={"created_at": f"gte.{_utc_day_start(start)}"},
+                order="created_at.desc",
                 limit=5000,
+                columns=(
+                    "id,created_at,provider,model,provider_key_id,"
+                    "prompt_tokens,completion_tokens,cached_tokens,cost_usd"
+                ),
             )
         )
-        end_s = end.isoformat()
-        return [r for r in rows if str(r.get("date", "")) <= end_s]
+        start_s, end_s = start.isoformat(), end.isoformat()
+        cells: dict[tuple, dict] = {}
+        for row in rows:
+            day = str(row.get("created_at", ""))[:10]
+            if day < start_s or day > end_s:
+                continue
+            key = (
+                day,
+                row.get("provider"),
+                row.get("model"),
+                row.get("provider_key_id"),
+            )
+            cell = cells.setdefault(
+                key,
+                {
+                    "date": day,
+                    "provider": row.get("provider"),
+                    "model": row.get("model"),
+                    "provider_key_id": row.get("provider_key_id"),
+                    "requests": 0,
+                    "tokens_in": 0,
+                    "tokens_out": 0,
+                    "cached_tokens": 0,
+                    "cost_usd": 0,
+                },
+            )
+            cell["requests"] += 1
+            cell["tokens_in"] += int(row.get("prompt_tokens") or 0)
+            cell["tokens_out"] += int(row.get("completion_tokens") or 0)
+            cell["cached_tokens"] += int(row.get("cached_tokens") or 0)
+            cell["cost_usd"] += float(row.get("cost_usd") or 0)
+        return sorted(cells.values(), key=lambda c: str(c["date"]), reverse=True)
 
     # -- combos / settings / providers / admins -----------------------
     def list_combos(self):
