@@ -141,7 +141,7 @@ tests substitute fakes for both (`server/tests/fakes.py`).
       key strategy: fill-first (lowest priority first, default) or
       sticky round-robin (limit 3). A key is skipped, never attempted,
       when it is locked (model_locks) or its daily quota is exhausted
-      (usage_ledger, counted by us — providers expose no countdown).
+      (usage_history, counted by us — providers expose no countdown).
    d. Per attempt: request hooks run first (phase-2 extension point;
       empty by default, fail-open), then the router decrypts the
       key (AES-256-GCM) and calls the provider's own API directly
@@ -168,10 +168,15 @@ tests substitute fakes for both (`server/tests/fakes.py`).
       FIRST failure is returned verbatim (it is the client's fault);
       otherwise 503 with `Retry-After` = earliest lock expiry, and a
       human-readable "reset after …" message.
-4. Every attempt — success or failure — writes the usage ledger:
+4. Every attempt — success or failure — writes usage bookkeeping:
    one transaction, three writes (per-request row in usage_history,
-   daily aggregate upsert in usage_ledger, lifetime counter in
-   admin_settings), exactly like 9Router's bookkeeping.
+   daily upsert in usage_ledger, lifetime counter in
+   admin_settings), exactly like 9Router's bookkeeping — with one
+   correction (2026-11-28 audit): PostgREST merge-duplicates
+   OVERWRITES the ledger row, so the ledger is a last-write
+   snapshot, NOT an aggregate, and nothing counts from it.
+   `daily_used()` and `usage_summary()` read usage_history (one row
+   per request) instead.
 ```
 
 ### Admin call
@@ -335,11 +340,11 @@ Clients must use `/v1/chat/completions`.
 | Error-classification table (text rules first, then status) | `error_rules.py` — `TEXT_RULES`, `STATUS_RULES` (data, not branches) | 429 → exponential backoff (2 s base, 5 min cap, 15 levels); 401/402/403/404 → fixed 2 min; unmatched 5xx/timeout → 30 s transient; request-scoped 4xx (400, context overflow) → never cools. |
 | HTTP 200 with empty content triggers fallback | `router.py` `_handle_json_attempt` + `_handle_stream_attempt` (45 s peek, nothing relayed until real content) | 30 s transient lock. |
 | Cooldowns are per-model locks | `model_locks` table via `store.py`; `locks.py` ladder | Lock key = (provider, model, provider_key_id). One bad model never blocks the whole key. |
-| No generic quota/reset countdown exists | `quota.py` + `usage_ledger` | We count usage ourselves. OpenRouter reset 00:00 UTC = 05:30 IST (computed, not polled); Gemini midnight Pacific; NVIDIA has no daily cap. |
+| No generic quota/reset countdown exists | `quota.py` + `usage_history` | We count usage ourselves. OpenRouter reset 00:00 UTC = 05:30 IST (computed, not polled); Gemini midnight Pacific; NVIDIA has no daily cap. |
 | Fill-first sequential drain (default), sticky round-robin opt-in | `router.py` `_order_keys` + `consecutive_use_count` in `provider_keys` | Round-robin is per-provider (`provider_strategies` setting), sticky limit 3. |
-| Usage bookkeeping: 1 txn, 3 writes + chars/4 estimate | `store.py` `record_usage` | Per-request row + daily aggregate upsert + lifetime counter; estimate flagged `estimated: true` with a +2000-token buffer. |
+| Usage bookkeeping: 1 txn, 3 writes + chars/4 estimate | `store.py` `record_usage` | Per-request row + ledger snapshot upsert + lifetime counter; estimate flagged `estimated: true` with a +2000-token buffer. Counts are read from `usage_history`, never from the ledger (its merge-duplicates upsert overwrites `requests` to 1 — 2026-11-28 audit). |
 | Secrets stored UNENCRYPTED in 9Router — do NOT copy | `crypto.py` + `config.py` | AES-256-GCM, key from `ENCRYPTION_KEY` env only (64 hex chars, fail-fast). Supabase never sees plaintext. |
-| Rotation state in memory is lost on restart | `store.py` `SupabaseStore` | ALL state in Supabase. The only in-memory state is the 60 s central-key probe cache and the in-flight relay buffer — both safe to lose. |
+| Rotation state in memory is lost on restart | `store.py` `SupabaseStore` | ALL state in Supabase. The only in-memory state is the 5 s /health ping cache, the chat concurrency semaphore, and the seed-retry thread (which exits after the first successful seed) — all safe to lose. |
 | Log truncation + key masking | `admin_api.py` `_key_view` (`key_last4` only); `gateway.py` logs statuses, never bodies | No prompt/response logging anywhere (`--detailed_debug` is never used). |
 
 ## 4. How to add things (extension guide)
@@ -417,10 +422,10 @@ caught and the original body is dispatched untouched (fail-open).
 
 | Limit | Value | How the design respects it |
 |---|---|---|
-| Render free web service | 512 MB RAM, 750 instance-hours/month pooled, sleeps after 15 min idle | **One service, one process** — the gateway (stdlib + `cryptography`, ~32 MB RSS) is the whole service. No worker, no cron job, no background thread. LiteLLM was removed 2026-11-28 precisely because it idled over this limit. |
+| Render free web service | 512 MB RAM, 750 instance-hours/month pooled, sleeps after 15 min idle | **One service, one process** — the gateway (stdlib + `cryptography`, ~32 MB RSS) is the whole service. One daemon thread retries the startup seed until Supabase answers (then exits); no worker, no cron job. LiteLLM was removed 2026-11-28 precisely because it idled over this limit. |
 | Render free static site | 100 GB bandwidth/month | Admin SPA is vanilla JS, no build, no framework — a few KB. |
-| Supabase free | 500 MB DB, 50k Auth MAU, pauses after 1 week idle | Usage rows are small; the ledger aggregates daily so the hot read is one row per key. A daily health-check (the gateway's own `/health` hit by any uptime monitor) keeps the project awake. RLS on, **0 policies** on key tables — all key access is via the service-role key, server-side only. |
-| OpenRouter free | 50 req/day + 20 req/min per account; resets 00:00 UTC | Fill-first drain + self-counted daily ledger; a locked key is never retried before its lock expires. The router never sends a request it knows will 429. |
+| Supabase free | 500 MB DB, 50k Auth MAU, pauses after 1 week idle | Usage rows are small; the hot quota read is one exact-count query per key over `usage_history`. A daily health-check (the gateway's own `/health` hit by any uptime monitor) keeps the project awake. RLS on, **0 policies** on key tables — all key access is via the service-role key, server-side only. |
+| OpenRouter free | 50 req/day + 20 req/min per account; resets 00:00 UTC | Fill-first drain + self-counted daily usage (`usage_history`); a locked key is never retried before its lock expires. The router never sends a request it knows will 429. |
 | NVIDIA NIM free | 40 req/min, no daily cap | No daily counter for NVIDIA (`daily_limit: None`); per-minute 429s still back off exponentially. |
 | Gemini free | ~20 req/day, ~5 req/min (verify live) | Daily limit 20 in the registry; reset midnight Pacific. |
 | Grok | No free tier | `paid_fallback_enabled` defaults to off for every provider; the step is skipped entirely unless the admin enables it AND a funded key exists. |
