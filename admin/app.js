@@ -247,6 +247,16 @@
   });
 
   // --- login (GoTrue REST, no SDK) ---
+  var passwordToggle = document.querySelector(".login-password-toggle");
+  passwordToggle.addEventListener("click", function () {
+    var password = $("login-password");
+    var showPassword = password.type === "password";
+    password.type = showPassword ? "text" : "password";
+    passwordToggle.textContent = showPassword ? "Hide" : "Show";
+    passwordToggle.setAttribute("aria-label", showPassword ? "Hide password" : "Show password");
+    passwordToggle.setAttribute("aria-pressed", String(showPassword));
+  });
+
   $("login-form").addEventListener("submit", async function (e) {
     e.preventDefault();
     $("login-error").textContent = "";
@@ -275,6 +285,10 @@
       tokenExpiresAt = Date.now() + ((data.expires_in || 3600) * 1000);
       email = em;
       $("login-password").value = "";
+      $("login-password").type = "password";
+      passwordToggle.textContent = "Show";
+      passwordToggle.setAttribute("aria-label", "Show password");
+      passwordToggle.setAttribute("aria-pressed", "false");
       saveSession();
       $("login-status").textContent = "Signed in.";
       enterApp();
@@ -368,6 +382,10 @@
     show($("sidebar"), false);
     show($("view-login"), true);
     $("login-password").value = "";
+    $("login-password").type = "password";
+    passwordToggle.textContent = "Show";
+    passwordToggle.setAttribute("aria-label", "Show password");
+    passwordToggle.setAttribute("aria-pressed", "false");
     banner("");
   }
 

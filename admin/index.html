@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>lite-llm — Admin</title>
+<link rel="icon" type="image/svg+xml" href="./favicon.svg">
 <style>
   /* lite-llm admin — single-page app, no build step, no dependencies.
      Layout follows the admin-panel patterns that work everywhere
@@ -150,10 +151,6 @@
     border-radius: var(--radius); padding: 1rem; margin: .75rem 0; }
   .once-box code { font-size: 1rem; word-break: break-all; background: var(--surface); }
   .once-box .warn-text { color: var(--warn); font-weight: 700; }
-  /* --- login --- */
-  #view-login { max-width: 26rem; margin: 4rem auto; background: var(--surface);
-    border: 1px solid var(--border); border-radius: var(--radius); padding: 1.5rem; }
-  #view-login h1 { margin-top: 0; }
   /* --- mobile --- */
   @media (max-width: 760px) {
     #app { flex-direction: column; }
@@ -218,18 +215,48 @@
     <div id="banner" class="hidden"></div>
 
     <!-- Login (only view until authenticated) -->
-    <section id="view-login">
-      <h1>lite-llm — admin</h1>
-      <p class="muted">Sign in to manage your gateway, keys and routing.</p>
-      <form id="login-form" class="stack">
-        <label>Email<br><input type="email" id="login-email" required autocomplete="username"></label>
-        <label>Password<br><input type="password" id="login-password" required autocomplete="current-password"></label>
-        <button type="submit" class="primary">Sign in</button>
-        <p id="login-status" class="muted" role="status" aria-live="polite"></p>
-        <p id="login-error"></p>
-      </form>
-      <p class="muted">Only authorized administrators can access this panel.
-      Need access? Ask the gateway owner.</p>
+    <section id="view-login" aria-labelledby="login-title">
+      <div class="login-landscape" aria-hidden="true">
+        <svg viewBox="0 0 1440 900" preserveAspectRatio="xMidYMid slice">
+          <path class="ridge ridge-back" d="M0 538 122 421l104 60 151-205 156 188 99-80 137 157 124-225 158 208 117-121 154 113 118-93v477H0Z"/>
+          <path class="ridge ridge-mid" d="m0 604 160-158 111 111 176-219 161 223 123-135 121 138 137-199 172 210 116-138 163 151v312H0Z"/>
+          <path class="ridge ridge-front" d="m0 704 175-168 156 144 143-190 151 179 135-136 141 150 148-180 158 183 133-130 150 110v234H0Z"/>
+        </svg>
+      </div>
+      <div class="login-card">
+        <div class="login-card-content">
+          <div class="login-brand" role="img" aria-label="Lite LLM">
+            <span class="login-brand-tiles" aria-hidden="true"><i></i><i></i><i></i></span>
+            <span class="login-brand-glyph" aria-hidden="true">L</span>
+          </div>
+          <h1 id="login-title">ADMIN PANEL</h1>
+          <p class="login-subtitle">Secure gateway access</p>
+          <form id="login-form" class="stack login-form">
+            <label class="login-field">
+              <span class="sr-only">Email address</span>
+              <svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="12" cy="8" r="3.2"/><path d="M5.5 20c.4-3.4 2.7-5.2 6.5-5.2s6.1 1.8 6.5 5.2"/></svg>
+              <input type="email" id="login-email" required autocomplete="username" placeholder="Email address">
+            </label>
+            <label class="login-field login-password-field">
+              <span class="sr-only">Password</span>
+              <svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="8.2" cy="15.8" r="3.4"/><path d="m10.7 13.3 7.7-7.7 2.2 2.2-2 2 1.8 1.8-2.3 2.3-1.8-1.8-3.2 3.2"/></svg>
+              <input type="password" id="login-password" required autocomplete="current-password" placeholder="Password">
+              <button class="login-password-toggle" type="button" aria-label="Show password" aria-pressed="false">Show</button>
+            </label>
+            <button type="submit" class="login-submit">Sign in</button>
+            <p id="login-status" class="login-status" role="status" aria-live="polite"></p>
+            <p id="login-error" class="login-error" role="alert"></p>
+          </form>
+          <p class="login-security-note">Only authorized administrators can access this panel. Need access? Ask the gateway owner.</p>
+        </div>
+        <div class="login-waves" aria-hidden="true">
+          <svg viewBox="0 0 420 150" preserveAspectRatio="none">
+            <path class="wave wave-deep" d="M0 61c48 17 66-53 110-35 49 20 76 20 121-17 44-36 76 34 116 38 29 3 50-8 73-19v122H0Z"/>
+            <path class="wave wave-mid" d="M0 82c47-3 70 14 108-11 44-29 87-12 124 8 48 27 71-1 108-3 30-2 53 8 80 0v74H0Z"/>
+            <path class="wave wave-front" d="M0 111c47-28 70-15 111 0 39 15 64-18 103-20 54-4 72 24 119 16 32-5 54-21 87-15v58H0Z"/>
+          </svg>
+        </div>
+      </div>
     </section>
 
     <!-- Dashboard views (hidden until login) -->
