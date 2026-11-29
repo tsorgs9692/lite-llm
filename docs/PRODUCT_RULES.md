@@ -43,3 +43,29 @@ These rules govern future changes to the admin panel and gateway.
 10. Gemini model discovery is not a free-tier catalog. Keep only documented free chat IDs, use a current free default, show Google's project/model-managed daily quota as dynamic, and apply conservative per-model RPM guardrails shared across each workspace's Gemini keys. Google remains authoritative and can return 429; respect cooldown and fallback.
 
 11. For OpenRouter, a `:free` suffix or models-endpoint listing is not proof that a model works. Only expose free model IDs after a real non-empty response probe succeeds, and block unverified/failed IDs at the router even if a client guesses the name. Probe a small batch on key add; let the owner request the next batch to avoid spending quota on hundreds of candidates.
+
+
+## Release and model-availability checklist
+
+Before calling a change live, verify the merged commit is the service's latest
+successful Render deployment and check the public gateway health endpoint. A
+GitHub merge alone is not proof that production deployed successfully.
+
+Before telling a user that a provider model will appear in a client picker:
+
+- Confirm that the user's own workspace has an active upstream provider key.
+  A central key authenticates the client to this gateway; it is not an NVIDIA,
+  OpenRouter or Gemini provider key.
+- Run key validation and model discovery, then require a successful non-empty
+  response probe for each discovered model before listing it to clients.
+- Confirm that the admin Central Key model list and the authenticated
+  `GET /v1/models` response include the exact requestable ID. NVIDIA NIM IDs
+  use the `nvidia_nim/<upstream-model-id>` prefix; OpenRouter-hosted NVIDIA
+  models use `openrouter/<upstream-model-id>` and are a separate route.
+- If a client does not show models, check its `/v1/models` fetch and request
+  counter before changing provider logic; then refresh the client's model list.
+- Rebase backend edits against current `main` and inspect the full diff so a
+  fix for one provider cannot undo another provider's model filters or quota
+  guardrails.
+- Never ask users to paste provider or central API keys into chat, and never
+  include secrets in logs, reports or model-test output.
