@@ -33,6 +33,8 @@ beyond it. Disabled keys contribute nothing.
 """
 from __future__ import annotations
 
+from .providers import GEMINI_FREE_CHAT_MODELS
+
 
 def build_models_list(store) -> list[dict]:
     """The /v1/models payload for one store. ``store`` needs
@@ -57,8 +59,12 @@ def build_models_list(store) -> list[dict]:
 
     def step_usable(step: str) -> bool:
         provider, _, model = str(step).partition("/")
+        if provider == "gemini" and model not in GEMINI_FREE_CHAT_MODELS:
+            return False
         return any(k.get("provider") == provider and (
-            k.get("model") == model or
+            (k.get("model") == model and
+             (provider != "gemini" or
+              ((k.get("meta") or {}).get("model_probes") or {}).get(model, {}).get("status") == "working")) or
             ((k.get("models_status") or "") == "verified" and
              model in (k.get("discovered_models") or []) and
              ((k.get("meta") or {}).get("model_probes") or {}).get(model, {}).get("status") == "working")
@@ -85,12 +91,15 @@ def build_models_list(store) -> list[dict]:
     for key in keys:
         provider = str(key.get("provider") or "")
         model = key.get("model")
-        if provider and model:
+        default_probe = ((key.get("meta") or {}).get("model_probes") or {}).get(model, {})
+        if (provider and model and (provider != "gemini" or
+                (model in GEMINI_FREE_CHAT_MODELS and default_probe.get("status") == "working"))):
             add(f"{provider}/{model}")
         if (key.get("models_status") or "") == "verified":
             probes = (key.get("meta") or {}).get("model_probes") or {}
             for discovered in key.get("discovered_models") or []:
                 if (isinstance(discovered, str) and discovered and
+                        (provider != "gemini" or discovered in GEMINI_FREE_CHAT_MODELS) and
                         (probes.get(discovered) or {}).get("status") == "working"):
                     add(f"{provider}/{discovered}")
 

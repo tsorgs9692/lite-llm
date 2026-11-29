@@ -43,7 +43,7 @@ import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 
-from .providers import PROVIDERS
+from .providers import GEMINI_FREE_CHAT_MODELS, PROVIDERS
 
 log = logging.getLogger("lite-llm.discovery")
 
@@ -124,7 +124,11 @@ def _parse_gemini(payload: object) -> list[str]:
         methods = item.get("supportedGenerationMethods") or []
         if not isinstance(name, str) or "generateContent" not in methods:
             continue
-        models.append(name[7:] if name.startswith("models/") else name)
+        model_id = name[7:] if name.startswith("models/") else name
+        # ListModels includes models that are paid or use non-chat
+        # surfaces. Keep only the explicitly documented free chat set.
+        if model_id in GEMINI_FREE_CHAT_MODELS:
+            models.append(model_id)
     return sorted(set(models))
 
 

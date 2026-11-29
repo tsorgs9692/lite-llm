@@ -38,3 +38,6 @@ These rules govern future changes to the admin panel and gateway.
 - A guided first-request check for a newly created personal central key.
 - Guest self-service password change and reset flow, with short-lived access
   and optional key expiry.
+
+9. Treat provider model listings as candidates, not free-tier catalogs. For Gemini, expose only documented free chat models and require a real successful response before central-key availability. Show project/model-managed quotas as dynamic; do not present a fixed per-key daily cap.
+10. Gemini model discovery is not a free-tier catalog. Keep only documented free chat IDs, use a current free default, show Google's project/model-managed daily quota as dynamic, and apply conservative per-model RPM guardrails shared across each workspace's Gemini keys. Google remains authoritative and can return 429; respect cooldown and fallback.

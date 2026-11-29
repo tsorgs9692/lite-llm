@@ -165,7 +165,10 @@ def add_key_row(
             "consecutive_use_count": 0,
             "model": model,
             "litellm_deployment": deployment,
-            "meta": {},
+            "models_status": "verified" if provider == "gemini" else "unverified",
+            "discovered_models": [model] if provider == "gemini" else [],
+            "meta": ({"model_probes": {model: {"status": "working"}}}
+                     if provider == "gemini" else {}),
         }
     )
 

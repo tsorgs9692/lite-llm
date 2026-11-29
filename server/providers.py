@@ -54,6 +54,30 @@ import urllib.request
 #     models, strip the "models/" prefix.
 # models_auth: "bearer" (Authorization header) or "query_key"
 # (Gemini's native endpoint takes ?key=).
+# Stable Gemini chat models whose standard requests have a documented
+# free tier. The models endpoint also returns paid, preview, image and
+# audio models; it is not a free-tier catalog.
+GEMINI_MODEL_RPM_LIMITS = {
+    # Conservative starting guardrails based on the lower end of the
+    # published/observed ranges; each Google project can have different limits.
+    "gemini-3.8-flash": 10,
+    "gemini-3.5-flash": 10,
+    "gemini-2.5-flash": 10,
+    "gemini-3.5-flash-lite": 15,
+    "gemini-3.1-flash-lite": 15,
+    "gemini-2.5-flash-lite": 15,
+}
+
+GEMINI_FREE_CHAT_MODELS = frozenset({
+    "gemini-3.8-flash",
+    "gemini-3.5-flash",
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+    # Legacy free models remain usable on projects where Google still exposes them.
+    "gemini-2.5-flash",
+    "gemini-2.5-flash-lite",
+})
+
 PROVIDERS: dict[str, dict] = {
     "openrouter": {
         "display_name": "OpenRouter",
@@ -96,9 +120,9 @@ PROVIDERS: dict[str, dict] = {
         "validate_url": "https://generativelanguage.googleapis.com/v1beta/models",
         "validate_method": "GET",
         "timeout_ms": 15_000,
-        "default_model": "gemini-2.5-flash",
-        "daily_limit": 20,  # verify live in AI Studio; repeatedly cut
-        "reset_clock": "pacific-midnight",
+        "default_model": "gemini-3.8-flash",
+        "daily_limit": None,  # Google enforces dynamic per-project/model quotas
+        "reset_clock": None,
         "category": "freeTier",
         "models_url": "https://generativelanguage.googleapis.com/v1beta/models",
         "models_kind": "gemini",
