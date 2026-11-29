@@ -87,6 +87,7 @@
   // instantly on click while fresh data loads in the background.
   var sectionCache = { providers: null, usage: null, settings: null };
   var centralKeysCache = null;
+  var renderSyncEnabled = false;
   // Test-status dot + per-key models (migration 004): which key
   // rows are expanded (survives the 10 s loadAll() re-render —
   // the detail row is re-added from the fresh data), which keys
@@ -460,16 +461,16 @@
   function renderSyncNote(status) {
     var el = $("render-sync-note");
     if (!el) return;
-    if (!status) { el.textContent = ""; return; }
-    if (status.enabled) {
-      el.textContent = "Render sync is ON — keys added here are also saved to " +
-        "Render env vars on lite-llm-gateway. Each change redeploys the " +
-        "gateway (~30–60 s cold start on the free tier).";
+    renderSyncEnabled = !!(status && status.enabled);
+    if (guestMode) { el.textContent = ""; return; }
+    if (renderSyncEnabled) {
+      el.textContent = "Keys are stored encrypted in Supabase and work immediately. " +
+        "Render environment sync is optional: use Sync to Render only when you need " +
+        "a provider key mirrored there; changing Render env vars can trigger a redeploy.";
     } else {
-      el.textContent = "Render sync is OFF — keys added here work immediately " +
-        "from Supabase, but are NOT mirrored to Render. To turn it on, " +
-        "add RENDER_API_KEY (your Render API key) as an env var on " +
-        "lite-llm-gateway in the Render dashboard.";
+      el.textContent = "Keys are stored encrypted in Supabase and work immediately. " +
+        "Render environment sync is optional and currently unavailable; the gateway " +
+        "does not need a redeploy when you add a key.";
     }
   }
 
@@ -481,7 +482,7 @@
     if (!sync) return ["", "info"];
     if (sync.status === "ok") return [sync.message || "", "info"];
     if (sync.status === "disabled" || sync.status === "skipped" ||
-        sync.status === "not_found") return [sync.message || "", "info"];
+        sync.status === "not_found" || sync.status === "manual") return [sync.message || "", "info"];
     return [sync.message || "Render sync failed.", "error"];
   }
 
@@ -501,6 +502,14 @@
       title = "Last test failed: " + (k.last_error || "unknown reason");
     }
     return '<span class="dot ' + cls + '" title="' + esc(title) + '"></span>';
+  }
+
+  function modelProbeFresh(probe) {
+    if (!probe || probe.status !== "working") return false;
+    if (!probe.checked_at) return true;
+    var checkedAt = Date.parse(probe.checked_at);
+    return Number.isFinite(checkedAt) && Date.now() - checkedAt >= 0 &&
+      Date.now() - checkedAt <= 86400000;
   }
 
   // One line summarising a discovery result for the Add-key banner.
@@ -524,7 +533,10 @@
     // Only show actual successful response probes. Free-but-untested
     // candidates and failed models stay out of the usable-model list.
     var visibleModels = Object.keys(probes).filter(function (m) {
-      return probes[m] && probes[m].status === "working";
+      return modelProbeFresh(probes[m]);
+    });
+    var staleModels = Object.keys(probes).filter(function (m) {
+      return probes[m] && probes[m].status === "working" && !modelProbeFresh(probes[m]);
     });
     var rank = { working: 0, failed: 1, skipped: 2, untested: 3 };
     visibleModels.sort(function (a, b) {
@@ -532,8 +544,19 @@
               rank[(probes[b] || {}).status || "untested"]) || a.localeCompare(b);
     });
     var status = k.models_status || "unverified";
-    var working = Object.keys(probes).filter(function (m) { return probes[m].status === "working"; }).length;
+    var scan = k.model_scan || {};
+    var working = visibleModels.length;
     var head = '<b>Working free models</b> <span class="muted">' + working + " confirmed by real response check</span><br>";
+    var scanNote = "";
+    if (scan.status === "checking") {
+      scanNote = '<span class="scan-note"><span class="scan-pulse"></span>' +
+        "Checking " + esc(scan.stage || "models") +
+        (scan.total ? " · " + Number(scan.completed || 0) + "/" + Number(scan.total) : "") +
+        "</span><br>";
+    } else if (scan.status === "partial" || scan.status === "failed") {
+      scanNote = '<span class="' + (scan.status === "failed" ? "error" : "muted") + '">' +
+        esc(scan.message || "Initial model check complete.") + "</span><br>";
+    }
     var body;
     if (status === "verified" && visibleModels.length) {
       var shown = visibleModels.slice(0, 60);
@@ -548,6 +571,9 @@
           (result.checked_at ? " · tested " + result.checked_at : "")) + '">' +
           esc(m) + " · " + esc(state) + "</span>";
       }).join(" ") + (visibleModels.length > 60 ? ' <span class="muted">+' + (visibleModels.length - 60) + " more</span>" : "");
+    } else if (status === "verified" && staleModels.length) {
+      body = '<span class="muted">' + staleModels.length +
+        " earlier success(es) are over 24 hours old and hidden until checked again. Use Test next 3 responses to refresh them.</span>";
     } else if (status === "verified") {
       body = '<span class="muted">No free model has passed a real response check yet.</span>';
     } else if (status === "failed") {
@@ -556,7 +582,7 @@
       body = '<span class="muted">Not verified yet — click Verify to check which free models this key can use.</span>';
     }
     var when = k.models_verified_at ? ' <span class="muted">Checked ' + esc(k.models_verified_at) + ".</span>" : "";
-    return '<div class="model-detail">' + head + body + when +
+    return '<div class="model-detail">' + head + scanNote + body + when +
       ' <button class="small" data-verify="' + esc(k.id) + '">Refresh list</button>' +
       ' <button class="small" data-probe="' + esc(k.id) + '">Test next 3 responses</button></div>';
   }
@@ -581,8 +607,56 @@
         "<td>" + used + "</td></tr>";
     }).join("") || '<tr><td colspan="5" class="muted">No keys yet — add one below.</td></tr>';
     renderQuota(keys);
+    renderSetup(keys);
     renderCombos(overview.combos || []);
   }
+
+  function renderSetup(keys) {
+    var root = $("setup-steps");
+    if (!root) return;
+    keys = keys || [];
+    var working = keys.reduce(function (n, k) {
+      return n + Object.keys(k.model_probes || {}).filter(function (m) {
+        return modelProbeFresh(k.model_probes[m]);
+      }).length;
+    }, 0);
+    var checking = keys.some(function (k) {
+      return k.model_scan && k.model_scan.status === "checking";
+    });
+    var centralKnown = Array.isArray(centralKeysCache);
+    var hasCentral = centralKnown && centralKeysCache.some(function (k) { return k.status === "active"; });
+    var done = [keys.length > 0, working > 0, hasCentral].filter(Boolean).length;
+    $("setup-progress").textContent = done + " of 3 complete";
+    var steps = [
+      { n: "01", title: "Add your provider key", text: keys.length ? keys.length + " key(s) saved to your private workspace." : "Connect OpenRouter, NVIDIA NIM, or Gemini.", done: keys.length > 0, action: "add", label: keys.length ? "Add another" : "Add a key" },
+      { n: "02", title: "Confirm a working free model", text: checking ? "A live response check is running in the background." : (working ? working + " model(s) have returned a real response." : "Only models that pass a real response check are exposed to clients."), done: working > 0, action: "models", label: checking ? "View progress" : "Review models" },
+      { n: "03", title: "Create a client credential", text: hasCentral ? "An active central key is ready for your app or friend." : (centralKnown ? "Create a separate revocable key for each client." : "Use one central key in your OpenAI-compatible app."), done: hasCentral, action: "client", label: hasCentral ? "Manage keys" : "Create client key" }
+    ];
+    root.innerHTML = steps.map(function (step) {
+      return '<article class="setup-step ' + (step.done ? "is-done" : "") + '">' +
+        '<span class="setup-index">' + (step.done ? "✓" : step.n) + "</span>" +
+        '<div class="setup-copy"><b>' + esc(step.title) + '</b><span>' + esc(step.text) + "</span></div>" +
+        '<button class="small" data-setup-action="' + step.action + '">' + esc(step.label) + "</button></article>";
+    }).join("");
+  }
+
+  $("setup-steps").addEventListener("click", function (e) {
+    var btn = e.target.closest("[data-setup-action]");
+    if (!btn) return;
+    var action = btn.getAttribute("data-setup-action");
+    if (action === "add") {
+      location.hash = "#/keys";
+      setTimeout(function () { $("add-key").focus(); }, 80);
+    } else if (action === "models") {
+      var key = keysCache.find(function (k) { return (k.discovered_models || []).length || Object.keys(k.model_probes || {}).length; }) || keysCache[0];
+      if (key) expandedKeys[key.id] = true;
+      location.hash = "#/keys";
+      renderQuota(keysCache);
+    } else {
+      location.hash = "#/keys";
+      setTimeout(function () { $("central-name").focus(); }, 80);
+    }
+  });
 
   // Keys grouped by provider, so several keys on one provider are
   // obvious (each its own row, tried in priority order within the
@@ -627,8 +701,10 @@
         var used = k.daily_limit ? (k.daily_used + "/" + k.daily_limit) : (k.daily_used + "/?");
         var pct = k.daily_limit ? Math.min(100, Math.round(100 * k.daily_used / k.daily_limit)) : 0;
         var nModels = (k.discovered_models || []).length;
+        var scan = k.model_scan || {};
         var modelsLabel = expandedKeys[k.id] ? "Hide models" :
-          "Models" + (k.models_status === "verified" ? " (" + nModels + ")" : "");
+          "Models" + (scan.status === "checking" ? " · checking" :
+            (k.models_status === "verified" ? " (" + nModels + ")" : ""));
         rows.push("<tr><td class=\"mono\">" + esc(k.litellm_deployment || k.id) + "</td>" +
           "<td>" + esc(k.provider) + "</td><td>" + testDot(k) + esc(k.label) + "</td>" +
           "<td>…" + esc(k.key_last4 || "") + "</td>" +
@@ -640,6 +716,8 @@
           '<button class="small" data-toggle="' + esc(k.id) + '" data-active="' + (k.is_active ? "1" : "0") + '">' +
           (k.is_active ? "Disable" : "Enable") + "</button> " +
           '<button class="small" data-rotate="' + esc(k.id) + '">Rotate</button> ' +
+          (renderSyncEnabled && !guestMode && k.provider !== "custom" ?
+            '<button class="small" data-render-sync="' + esc(k.id) + '">Sync to Render</button> ' : "") +
           '<button class="small danger" data-delete="' + esc(k.id) + '">Delete</button></td></tr>');
         if (expandedKeys[k.id]) {
           rows.push('<tr class="detail-row"><td colspan="8">' + modelDetailHtml(k) + "</td></tr>");
@@ -671,11 +749,18 @@
     if (!btn) return;
     var id = btn.getAttribute("data-test") || btn.getAttribute("data-toggle") ||
              btn.getAttribute("data-rotate") || btn.getAttribute("data-delete") ||
-             btn.getAttribute("data-models") || btn.getAttribute("data-verify") || btn.getAttribute("data-probe");
+             btn.getAttribute("data-models") || btn.getAttribute("data-verify") ||
+             btn.getAttribute("data-probe") || btn.getAttribute("data-render-sync");
     if (!id) return;
     btn.disabled = true;
     try {
-      if (btn.hasAttribute("data-test")) {
+      if (btn.hasAttribute("data-render-sync")) {
+        var syncResult = await api("/api/admin/keys/" + encodeURIComponent(id) + "/render-sync",
+                                   { method: "POST", body: "{}" });
+        var syncMsg = renderSyncBanner(syncResult && syncResult.render_sync);
+        await loadAll();
+        banner(syncMsg[0] || "Render sync finished.", syncMsg[1]);
+      } else if (btn.hasAttribute("data-test")) {
         var res = await api("/api/admin/keys/" + encodeURIComponent(id) + "/test",
                             { method: "POST", body: "{}" });
         alert("Key test: " + (res.test_status || res.message || "unknown"));
@@ -731,22 +816,30 @@
         var label = row ? row.children[2].textContent : "";
         var fresh = prompt("Paste the NEW key for " + label + " (" + provider + "). The old key is deleted only after the new one validates.");
         if (!fresh) return;
-        // Rotate = add (mirrors the new key to Render) then delete
-        // (removes the old key's Render var when it matches). Both
-        // sync results are reported, like the Add form does.
+        // Keep the old key until the replacement has produced at least
+        // one real model response. Its scan runs in the background.
         var rotAdd = await api("/api/admin/keys", {
           method: "POST",
           body: JSON.stringify({ provider: provider, label: label, key: fresh.trim() }),
         });
+        if (!rotAdd || !rotAdd.id) throw new Error("The new key was not saved.");
+        expandedKeys[rotAdd.id] = true;
+        banner("New key saved. Checking real model responses; the old key stays active until this passes.", "info");
+        var rotScan = await waitForModelScan(rotAdd.id, 120000);
+        if (!rotScan || ["ready", "partial"].indexOf(rotScan.status) === -1) {
+          await loadAll();
+          banner(rotScan && rotScan.status === "checking" ?
+            "The new key is still being checked. The old key was kept; review the new key under Models." :
+            "The new key did not pass a live model check. The old key was kept in rotation.", "error");
+          return;
+        }
         var rotDel = await api("/api/admin/keys/" + encodeURIComponent(id), { method: "DELETE" });
-        var rotSync = renderSyncBanner(rotAdd && rotAdd.render_sync);
         var rotDelSync = renderSyncBanner(rotDel && rotDel.render_sync);
         await loadAll();
-        var rotMsg = "Key rotated — the new key is in rotation now.";
-        if (rotSync[1] === "error") rotMsg += " " + rotSync[0];
-        else if (rotDelSync[1] === "error") rotMsg += " " + rotDelSync[0];
-        else if (rotSync[0]) rotMsg += " " + rotSync[0];
-        banner(rotMsg, (rotSync[1] === "error" || rotDelSync[1] === "error") ? "error" : "info");
+        var rotMsg = "Key rotated after the replacement returned a real response.";
+        if (rotScan.status === "partial") rotMsg += " Some listed candidates remain untested; only confirmed working models are exposed.";
+        if (rotDelSync[1] === "error") rotMsg += " " + rotDelSync[0];
+        banner(rotMsg, rotDelSync[1] === "error" ? "error" : "info");
       }
     } catch (err) { alert("Request failed: " + err.message); }
     finally { btn.disabled = false; }
@@ -758,6 +851,41 @@
     location.hash = "#/keys";
     setTimeout(function () { $("central-name").focus(); }, 50);
   });
+
+  async function waitForModelScan(keyId, maxWaitMs) {
+    var started = Date.now();
+    while (token && Date.now() - started < maxWaitMs) {
+      var data = await api("/api/admin/keys");
+      var list = data.keys || [];
+      renderQuota(list);
+      renderSetup(list);
+      var key = list.find(function (k) { return k.id === keyId; });
+      if (!key) return null;
+      if (key.model_scan && key.model_scan.status !== "checking") return key.model_scan;
+      await new Promise(function (resolve) { setTimeout(resolve, 3500); });
+    }
+    return { status: "checking", message: "Scan is still in progress." };
+  }
+
+  function watchModelScan(keyId) {
+    waitForModelScan(keyId, 120000).then(async function (scan) {
+      if (!token) return;
+      await loadAll();
+      if (scan && scan.status === "ready") {
+        banner(scan.message || "Key verified and added to rotation.", "info");
+      } else if (scan && scan.status === "partial") {
+        banner((scan.message || "Some models passed the live check.") +
+          " Untested candidates stay hidden from client model lists.", "info");
+      } else if (scan && scan.status === "failed") {
+        banner((scan.message || "No model passed the live response check.") +
+          " The key remains disabled; the previous working pool is untouched.", "error");
+      } else {
+        banner("Model check is still running. The key stays out of rotation until at least one real response passes.", "info");
+      }
+    }).catch(function (err) {
+      banner("The key is saved; model check will resume when the dashboard reconnects. " + err.message, "info");
+    });
+  }
 
   // --- Add key / custom provider ---
   $("add-key-form").addEventListener("submit", async function (e) {
@@ -781,23 +909,19 @@
       });
       $("add-key").value = "";
       $("add-label").value = "";
-      // The key is in rotation now (Supabase is the source of
-      // truth). The render_sync field says whether the Render
-      // env-var mirror also took it — surface failures plainly.
-      // The banner is set AFTER loadAll() because a successful
-      // refresh clears it (see loadAll).
-      var sync = renderSyncBanner(added && added.render_sync);
-      var msg = (added.is_active ? "Key added — it is in rotation now." :
-        "Key saved but disabled: its first real model response did not pass. Review Models before enabling.") +
-        (sync[0] ? " " + sync[0] : "") + discoveryMsg(added && added.discovery);
-      if (added && added.probe && added.probe.tested && added.probe.tested.length) {
-        msg += " Real response: " + added.probe.tested[0].model +
-          " — " + added.probe.tested[0].status + ".";
-      }
       if (added && added.id) expandedKeys[added.id] = true;
       await loadAll();
-      banner(msg, sync[1]);
       location.hash = "#/keys";
+      if (added && added.model_scan && added.model_scan.status === "checking") {
+        banner("Key saved securely. Testing the provider and free models in the background; it joins rotation only after a model returns a real response.", "info");
+        watchModelScan(added.id);
+      } else {
+        var sync = renderSyncBanner(added && added.render_sync);
+        var msg = (added.is_active ? "Key added and ready." :
+          "Key saved but remains disabled because its live model check did not pass.") +
+          (sync[0] ? " " + sync[0] : "") + discoveryMsg(added && added.discovery);
+        banner(msg, sync[1]);
+      }
     } catch (err) { $("form-error").textContent = err.message; }
     finally { btn.disabled = false; }
   });
@@ -831,6 +955,7 @@
       var data = await api("/api/admin/central-keys");
       centralKeysCache = data.central_keys || [];
       renderCentralKeys(centralKeysCache);
+      renderSetup(keysCache);
       $("central-keys-error").textContent = "";
     } catch (err) {
       if (!centralKeysCache) {
@@ -1195,6 +1320,13 @@
       '  -H "Authorization: Bearer <central-key>" \\\n' +
       '  -H "Content-Type: application/json" \\\n' +
       '  -d \'{"model": "chat", "messages": [{"role": "user", "content": "Hello"}]}\'';
+    $("central-js").textContent =
+      "const apiKey = process.env.LITE_LLM_API_KEY;\n" +
+      "const response = await fetch(" + JSON.stringify((API || "<gateway>") + "/v1/chat/completions") + ", {\n" +
+      "  method: \"POST\",\n" +
+      "  headers: { \"Authorization\": \"Bearer \" + apiKey, \"Content-Type\": \"application/json\" },\n" +
+      "  body: JSON.stringify({ model: \"chat\", messages: [{ role: \"user\", content: \"Hello\" }] })\n" +
+      "});\nconsole.log(await response.json());";
     loadCentralModels();
   }
 
@@ -1237,6 +1369,7 @@
   }
   $("copy-base-url").addEventListener("click", function () { copyText(API || "", this); });
   $("copy-curl").addEventListener("click", function () { copyText($("central-curl").textContent, this); });
+  $("copy-central-js").addEventListener("click", function () { copyText($("central-js").textContent, this); });
 
   // --- OpenRouter reset countdown: 00:00 UTC = 05:30 IST, computed locally.
   // OpenRouter exposes no reset API; this is arithmetic, not a poll.

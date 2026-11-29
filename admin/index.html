@@ -270,6 +270,15 @@
           <div class="tile"><div class="label">Fallback errors today</div><div class="value" id="ov-fallbacks">–</div><div class="sub">eligible upstream attempts</div></div>
           <div class="tile"><div class="label">OpenRouter resets in</div><div class="value" id="ov-reset" style="font-size:1.15rem">–</div><div class="sub">00:00 UTC = 05:30 IST, computed locally</div></div>
         </div>
+        <section class="setup-guide" aria-labelledby="setup-title">
+          <div class="setup-heading">
+            <div><span class="eyebrow">Quick start</span><h2 id="setup-title">From provider key to first request</h2></div>
+            <span id="setup-progress" class="setup-progress">0 of 3 complete</span>
+          </div>
+          <div id="setup-steps" class="setup-steps">
+            <p class="muted">Loading your setup progress…</p>
+          </div>
+        </section>
         <h2>Keys at a glance</h2>
         <div class="table-wrap"><table>
           <thead><tr><th>Deployment</th><th>Provider</th><th>Key</th><th>Status</th><th>Used today</th></tr></thead>
@@ -295,7 +304,7 @@
         <h2>Keys in rotation</h2>
         <div class="key-filters">
           <label>Find a key <input id="keys-search" type="search" placeholder="Search provider, label or model"></label>
-          <label>Status <select id="keys-status"><option value="all">All</option><option value="active">Active</option><option value="cooldown">Cooldown</option><option value="disabled">Disabled</option><option value="invalid">Invalid</option></select></label>
+          <label>Status <select id="keys-status"><option value="all">All</option><option value="checking">Checking</option><option value="active">Active</option><option value="cooldown">Cooldown</option><option value="disabled">Disabled</option><option value="invalid">Invalid</option></select></label>
         </div>
         <div class="table-wrap"><table>
           <thead><tr><th>Deployment</th><th>Provider</th><th>Label</th><th>Key</th><th>Status</th><th>Used today</th><th>Model</th><th>Actions</th></tr></thead>
@@ -347,9 +356,7 @@
           <label>Upstream API key <input id="add-key" type="password" placeholder="Paste the upstream API key" required autocomplete="off"></label>
           <button type="submit" class="primary">Validate &amp; add</button>
           <p id="form-error" class="error"></p>
-          <p class="muted">The key is validated live against its provider before
-          anything is stored, then encrypted (AES-256-GCM) server-side. It joins
-          rotation after a real response check. A failed check leaves it disabled so you can review it; no restart needed.</p>
+          <p class="muted">The key is encrypted and saved first. Provider validation and free-model response checks run in the background; it joins rotation only after at least one free model returns a real response. A failed check leaves it disabled so you can review it.</p>
           <p id="render-sync-note" class="muted"></p>
         </form>
 
@@ -493,7 +500,17 @@
   -H "Authorization: Bearer &lt;central-key&gt;" \
   -H "Content-Type: application/json" \
   -d '{"model": "chat", "messages": [{"role": "user", "content": "Hello"}]}'</pre>
-        <button id="copy-curl" class="small">Copy example</button>
+        <button id="copy-curl" class="small">Copy cURL</button>
+        <h3>JavaScript (Node.js)</h3>
+        <p class="muted">Set <code>LITE_LLM_API_KEY</code> to a central key. Keep it in an environment variable; never commit it to your app.</p>
+        <pre id="central-js">const apiKey = process.env.LITE_LLM_API_KEY;
+const response = await fetch("&lt;gateway&gt;/v1/chat/completions", {
+  method: "POST",
+  headers: { "Authorization": "Bearer " + apiKey, "Content-Type": "application/json" },
+  body: JSON.stringify({ model: "chat", messages: [{ role: "user", content: "Hello" }] })
+});
+console.log(await response.json());</pre>
+        <button id="copy-central-js" class="small">Copy JavaScript</button>
         <p class="muted">Model <code>chat</code> is the fallback chain:
         OpenRouter free → NVIDIA free → Gemini free. The gateway sleeps
         after 15 min idle on Render free — the first request after that

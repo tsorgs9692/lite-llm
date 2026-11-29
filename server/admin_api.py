@@ -11,10 +11,12 @@ lists the panel's Providers & Fallback section renders
 dashboard-generated central keys (POST/GET /api/admin/central-keys,
 POST /api/admin/central-keys/{id}/revoke — migration 003;
 the full key is returned exactly once, at creation).
-Free-model discovery (migration 004): POST /api/admin/keys adds
-run the provider's models endpoint with the key and store the
-free models on the row (GET /api/admin/keys/{id}/verify re-runs
-it; POST .../test also refreshes them); GET
+Free-model discovery (migration 004): POST /api/admin/keys saves the
+encrypted key immediately, then validates and probes free models in
+a bounded background scan; GET /api/admin/keys exposes scan progress.
+Only models with a successful real response probe are exposed to
+central-key clients. (GET /api/admin/keys/{id}/verify re-runs
+discovery; POST .../test also refreshes it); GET
 /api/admin/central-key-models returns the same model list GET
 /v1/models offers central-key clients, for the panel's Central
 Key section. A failed discovery never blocks an add.
@@ -30,9 +32,10 @@ setup hint — there is deliberately no auto-admin and no default
 password (the 9Router '123456' lesson).
 
 Keys are NEVER returned to the panel: responses carry only
-last-4 + counters. A key is sent to the backend only on add,
-over TLS, validated live against its provider, then encrypted
-(AES-256-GCM) before storage.
+last-4 + counters. A submitted key is encrypted (AES-256-GCM) in
+Supabase first, then validated and response-probed in a bounded
+background scan. It stays disabled until the checks pass. Plaintext
+is held only in the worker and is never returned to the browser.
 
 This module is HTTP-framework-free: ``dispatch()`` takes a
 method/path/query/headers/body and returns
@@ -45,6 +48,7 @@ import json
 import logging
 import re
 import secrets
+import threading
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
@@ -64,6 +68,10 @@ log = logging.getLogger("lite-llm.admin")
 UTC = timezone.utc
 _COMBO_NAME_RE = re.compile(r"^[A-Za-z0-9_.\-]+$")
 _PERIODS = {"today": 0, "24h": 1, "7d": 7, "30d": 30}
+
+_MODEL_SCAN_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="free-model-scan")
+_MODEL_SCAN_LOCK = threading.Lock()
+_ACTIVE_MODEL_SCANS: set[str] = set()
 
 # Dashboard-generated central keys (migration 003, docs/api-keys-design.md):
 # `sk-gw-` + 42 base64url chars (48 total, ~252 bits from
@@ -232,6 +240,16 @@ class AdminAPI:
             safe["checked_at"] = datetime.now(UTC).isoformat()
             previous[model] = safe
             tested.append({"model": model, **safe})
+            scan = dict(meta.get("model_scan") or {})
+            if scan.get("status") == "checking":
+                scan.update({
+                    "stage": "testing models",
+                    "completed": len(tested),
+                    "total": len(selected),
+                })
+                meta["model_probes"] = previous
+                meta["model_scan"] = scan
+                self._patch_key_tolerant(key_id, {"meta": meta})
         meta["model_probes"] = previous
         saved = self._patch_key_tolerant(key_id, {"meta": meta})
         return {"tested": tested, "remaining": len([m for m in candidates if m not in previous]),
@@ -509,7 +527,9 @@ class AdminAPI:
         if method == "GET" and rest == ["health"]:
             return 200, self.health()
         if method == "GET" and rest == ["keys"]:
-            return 200, {"keys": self._key_views()}
+            rows = self.store.list_keys(active_only=False)
+            self._resume_pending_model_scans(rows)
+            return 200, {"keys": self._key_views(rows)}
         if method == "POST" and rest == ["keys"]:
             return 201, self.add_key(data)
         if method == "POST" and len(rest) == 3 and rest[0] == "keys" and rest[2] == "test":
@@ -518,6 +538,8 @@ class AdminAPI:
             return 200, self.verify_key(rest[1])
         if method == "POST" and len(rest) == 3 and rest[0] == "keys" and rest[2] == "probe":
             return 200, self.probe_key(rest[1])
+        if method == "POST" and len(rest) == 3 and rest[0] == "keys" and rest[2] == "render-sync":
+            return 200, self.sync_key_to_render(rest[1])
         if method == "POST" and len(rest) == 3 and rest[0] == "keys" and rest[2] == "toggle":
             return 200, self.toggle_key(rest[1], data)
         if method == "DELETE" and len(rest) == 2 and rest[0] == "keys":
@@ -613,6 +635,7 @@ class AdminAPI:
                 lambda: self.store.list_combos(),
             ]
         )
+        self._resume_pending_model_scans(keys_rows)
         keys = self._key_views(rows=keys_rows)
         active = provider or next(
             (k["provider"] for k in keys if k["is_active"]), None
@@ -716,6 +739,7 @@ class AdminAPI:
             "models_verified_at": row.get("models_verified_at"),
             "models_error": row.get("models_error"),
             "model_probes": model_probes,
+            "model_scan": (row.get("meta") or {}).get("model_scan") or None,
         }
 
     def add_key(self, data: dict) -> dict:
@@ -734,52 +758,211 @@ class AdminAPI:
             raise AdminError(400, "label is required")
         if not key:
             raise AdminError(400, "key is required")
+
         entry = PROVIDERS[provider]
-        result = validate_key(provider, key)
-        if not result.ok:
-            raise AdminError(400, f"key validation failed: {result.message}")
         model = str(entry["default_model"])
+        scan = {
+            "status": "checking",
+            "stage": "validating key",
+            "completed": 0,
+            "total": 1,
+        }
         row = self._insert_key_row(
             provider=provider,
             label=label,
             key=key,
             model=model,
-            daily_limit=result.daily_limit if result.daily_limit is not None else entry.get("daily_limit"),
-            meta={},
+            daily_limit=entry.get("daily_limit"),
+            meta={"model_scan": scan},
+            is_active=False,
+            status="checking",
         )
-        # No registration step: the router resolves store rows at
-        # request time, so the key joins the rotation immediately.
-        # Best-effort Render mirror afterwards (never fails the add):
-        # the key is live from Supabase even if the mirror fails.
-        # Then best-effort free-model discovery (also never fails
-        # the add): the key works from its default model even when
-        # discovery fails or migration 004 has not run yet.
+        self._queue_model_scan(str(row["id"]), provider, key)
         view = self._key_view(row)
-        view["render_sync"] = self._sync_add_best_effort(provider, key)
-        view["discovery"] = self._discover_and_store(row["id"], provider, key)
-        view["probe"] = self._probe_and_store(
-            row["id"], provider, key, view["discovery"].get("models") or [],
-            batch=(len(GEMINI_FREE_CHAT_MODELS) if provider == "gemini" else
-                   (3 if provider == "openrouter" else 1))
-        )
-        tested = view["probe"].get("tested") or []
-        # Gemini's small free allowlist is fully probed; OpenRouter tests
-        # the default plus two candidates. Activate only after at least one
-        # real response succeeds, and reveal only successful probes.
-        working = [item for item in tested if item.get("status") == "working"]
-        no_working_model = (
-            (not working) if provider == "gemini" else
-            (not tested or tested[0].get("status") != "working")
-        )
-        # OpenRouter scans only three candidates during add. Keep its key
-        # available for later batches, while the router refuses every
-        # model without a successful probe. Gemini's bounded free list is
-        # fully checked now, so disable that key if none passed.
-        if provider in ("gemini", "nvidia_nim") and no_working_model:
-            self.store.update_key(row["id"], {"is_active": False, "status": "disabled"})
-            view["is_active"] = False
-            view["status"] = "disabled"
+        view["render_sync"] = {
+            "status": "manual",
+            "message": (
+                "Saved encrypted in Supabase. Render environment sync is optional "
+                "and only runs when you choose Sync to Render."
+            ),
+        }
         return view
+
+    def _queue_model_scan(self, key_id: str, provider: str, plaintext: str) -> None:
+        with _MODEL_SCAN_LOCK:
+            if key_id in _ACTIVE_MODEL_SCANS:
+                return
+            _ACTIVE_MODEL_SCANS.add(key_id)
+        try:
+            _MODEL_SCAN_EXECUTOR.submit(
+                self._scan_added_key, key_id, provider, plaintext
+            )
+        except Exception:
+            with _MODEL_SCAN_LOCK:
+                _ACTIVE_MODEL_SCANS.discard(key_id)
+            raise
+
+    def _resume_pending_model_scans(self, rows: list[dict]) -> None:
+        for row in rows:
+            scan = (row.get("meta") or {}).get("model_scan") or {}
+            if scan.get("status") != "checking":
+                continue
+            key_id = str(row.get("id") or "")
+            if not key_id:
+                continue
+            try:
+                plaintext = crypto.decrypt_key(
+                    row["encrypted_key"], self.encryption_key
+                )
+            except (KeyError, crypto.DecryptError):
+                self.store.update_key(
+                    key_id, {"is_active": False, "status": "disabled"}
+                )
+                self._set_model_scan(key_id, {
+                    "status": "failed",
+                    "stage": "recovery",
+                    "message": "Stored key could not be decrypted. Re-add it to continue.",
+                })
+                continue
+            self._queue_model_scan(
+                key_id, str(row.get("provider") or ""), plaintext
+            )
+
+    def _set_model_scan(self, key_id: str, state: dict) -> None:
+        row = self.store.get_key(key_id)
+        if not row:
+            return
+        meta = dict(row.get("meta") or {})
+        updated = dict(state)
+        updated["updated_at"] = datetime.now(UTC).isoformat()
+        meta["model_scan"] = updated
+        self._patch_key_tolerant(key_id, {"meta": meta})
+
+    def _scan_added_key(self, key_id: str, provider: str, plaintext: str) -> None:
+        try:
+            self._set_model_scan(key_id, {
+                "status": "checking",
+                "stage": "validating key",
+                "completed": 0,
+                "total": 1,
+            })
+            result = validate_key(provider, plaintext)
+            if not result.ok:
+                self.store.update_key(
+                    key_id, {"is_active": False, "status": "disabled"}
+                )
+                self._set_model_scan(key_id, {
+                    "status": "failed",
+                    "stage": "validation",
+                    "message": result.message or "Provider rejected this key.",
+                })
+                return
+
+            if result.daily_limit is not None:
+                self.store.update_key(
+                    key_id, {"daily_limit": result.daily_limit}
+                )
+            self._set_model_scan(key_id, {
+                "status": "checking",
+                "stage": "finding free models",
+                "completed": 0,
+                "total": 1,
+            })
+            discovery = self._discover_and_store(key_id, provider, plaintext)
+            if discovery.get("status") != "verified":
+                self.store.update_key(
+                    key_id, {"is_active": False, "status": "disabled"}
+                )
+                self._set_model_scan(key_id, {
+                    "status": "failed",
+                    "stage": "finding free models",
+                    "message": discovery.get("error") or "Model discovery failed.",
+                })
+                return
+
+            if provider in ("openrouter", "nvidia_nim", "gemini"):
+                models = discovery.get("models") or []
+                batch = (
+                    len(GEMINI_FREE_CHAT_MODELS) if provider == "gemini" else
+                    3 if provider == "openrouter" else 1
+                )
+                self._set_model_scan(key_id, {
+                    "status": "checking",
+                    "stage": "testing real responses",
+                    "completed": 0,
+                    "total": min(len(models), batch),
+                })
+                probe = self._probe_and_store(
+                    key_id, provider, plaintext, models, batch=batch
+                )
+                working = [
+                    item for item in (probe.get("tested") or [])
+                    if item.get("status") == "working"
+                ]
+                ready = bool(working)
+                self.store.update_key(key_id, {
+                    "is_active": ready,
+                    "status": "active" if ready else "disabled",
+                })
+                remaining = int(probe.get("remaining") or 0)
+                scan_status = "ready" if ready and remaining == 0 else (
+                    "partial" if ready else "failed"
+                )
+                self._set_model_scan(key_id, {
+                    "status": scan_status,
+                    "stage": "complete",
+                    "completed": len(probe.get("tested") or []),
+                    "total": len(probe.get("tested") or []),
+                    "working": len(working),
+                    "remaining": remaining,
+                    "message": (
+                        f"{len(working)} model(s) returned a real response."
+                        if ready and remaining == 0 else
+                        f"{len(working)} model(s) returned a real response; "
+                        f"{remaining} listed candidate(s) remain untested."
+                        if ready else
+                        "No model in this check returned a response. You can test the next batch."
+                    ),
+                })
+                return
+
+            self.store.update_key(
+                key_id, {"is_active": True, "status": "active"}
+            )
+            self._set_model_scan(key_id, {
+                "status": "ready",
+                "stage": "complete",
+                "message": "Provider key validated and added.",
+            })
+        except Exception:
+            log.exception("background model scan failed for key %s", key_id)
+            try:
+                self.store.update_key(
+                    key_id, {"is_active": False, "status": "disabled"}
+                )
+                self._set_model_scan(key_id, {
+                    "status": "failed",
+                    "stage": "scan",
+                    "message": "The check stopped unexpectedly. Use Test to retry.",
+                })
+            except Exception:
+                log.exception("could not save model scan failure for key %s", key_id)
+        finally:
+            with _MODEL_SCAN_LOCK:
+                _ACTIVE_MODEL_SCANS.discard(key_id)
+
+    def sync_key_to_render(self, key_id: str) -> dict:
+        row = self._get_key_or_404(key_id)
+        try:
+            plaintext = crypto.decrypt_key(row["encrypted_key"], self.encryption_key)
+        except crypto.DecryptError as exc:
+            raise AdminError(500, "stored key cannot be decrypted") from exc
+        return {
+            "id": key_id,
+            "render_sync": self._sync_add_best_effort(
+                str(row.get("provider") or ""), plaintext
+            ),
+        }
 
     def add_provider(self, data: dict) -> dict:
         name = str(data.get("name") or "").strip()
@@ -824,6 +1007,8 @@ class AdminAPI:
         result = self._probe_and_store(
             key_id, row["provider"], plaintext, row.get("discovered_models") or []
         )
+        if any(item.get("status") == "working" for item in result.get("tested") or []):
+            self.store.update_key(key_id, {"is_active": True, "status": "active"})
         return {"id": key_id, "probe": result,
                 "model_probes": (self._get_key_or_404(key_id).get("meta") or {}).get("model_probes") or {}}
 
@@ -907,6 +1092,9 @@ class AdminAPI:
             raise AdminError(400, "is_active (boolean) is required")
         patch: dict = {"is_active": is_active}
         if is_active:
+            scan = (key.get("meta") or {}).get("model_scan") or {}
+            if scan.get("status") == "checking":
+                raise AdminError(409, "This key is still being checked. Wait for the model scan to finish.")
             # Re-activating wipes all locks for the key (9Router
             # resetHealthStateOnActivation) and restores its status.
             self.store.delete_locks_for_key(key_id)
@@ -1162,7 +1350,8 @@ class AdminAPI:
         return key
 
     def _insert_key_row(
-        self, *, provider, label, key, model, daily_limit, meta
+        self, *, provider, label, key, model, daily_limit, meta,
+        is_active: bool = True, status: str = "active",
     ) -> dict:
         key_id = str(uuid.uuid4())
         short = key_id.replace("-", "")[:8]
@@ -1174,8 +1363,8 @@ class AdminAPI:
             "encrypted_key": crypto.encrypt_key(key, self.encryption_key),
             "key_last4": crypto.key_last4(key),
             "priority": self._next_priority(provider),
-            "is_active": True,
-            "status": "active",
+            "is_active": is_active,
+            "status": status,
             "daily_limit": daily_limit,
             "model": model,
             "litellm_deployment": deployment,
