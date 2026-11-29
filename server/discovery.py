@@ -1,9 +1,10 @@
 """Per-key free-model auto-discovery.
 
 When the owner adds an upstream key in the dashboard, the gateway
-calls the provider's models endpoint WITH that key and finds which
-free models the key can actually use — then attaches them to the
-key row (``discovered_models`` + ``models_status`` + ``models_-
+calls the provider's models endpoint WITH that key and gathers
+eligible free-model candidates. The endpoint listing alone does not
+prove a model can answer; only a successful real chat probe marks it
+working. The candidates are attached to the key row (``discovered_models`` + ``models_status`` + ``models_-
 verified_at``, migration 004). Clicking a key in the panel, the
 Verify button, and the Test button all re-run the same check.
 
@@ -43,16 +44,13 @@ import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 
-from .providers import PROVIDERS
+from .providers import GEMINI_FREE_CHAT_MODELS, PROVIDERS
 
 log = logging.getLogger("lite-llm.discovery")
 
 MAX_MODELS = 500
 
-# NVIDIA's models endpoint can lag behind the public API Catalog. Keep
-# these catalog-confirmed free chat endpoints discoverable so each new
-# NVIDIA key can run the same real-response check used for dynamic models.
-# Central clients still see them only after the per-key probe returns text.
+# NVIDIA model listing can lag behind its public API Catalog.
 NVIDIA_FREE_CHAT_CANDIDATES = (
     "nvidia/nemotron-3.5-lightning-30b-a3b",
     "nvidia/nemotron-3.5-super-vl-120b-a12b",
@@ -60,6 +58,7 @@ NVIDIA_FREE_CHAT_CANDIDATES = (
     "z-ai/glm-5-3-flash",
     "mistralai/mistral-large-4-1t-a52b",
 )
+
 
 
 class DiscoveryError(Exception):
@@ -73,11 +72,10 @@ def _utcnow_iso() -> str:
 
 
 def _nvidia_catalog_fallback(reason: str) -> dict:
-    """Use official free chat candidates when NVIDIA's model list is down.
+    """Use free chat candidates if NVIDIA's model list is unavailable.
 
-    The key was validated separately by the admin API. These entries are
-    only candidates; the ordinary per-model response probe still decides
-    which ones are advertised to central-key clients.
+    Entries are candidates only; the real response probe decides which
+    models are advertised to central-key clients.
     """
     return {
         "status": "verified",
@@ -151,7 +149,11 @@ def _parse_gemini(payload: object) -> list[str]:
         methods = item.get("supportedGenerationMethods") or []
         if not isinstance(name, str) or "generateContent" not in methods:
             continue
-        models.append(name[7:] if name.startswith("models/") else name)
+        model_id = name[7:] if name.startswith("models/") else name
+        # ListModels includes models that are paid or use non-chat
+        # surfaces. Keep only the explicitly documented free chat set.
+        if model_id in GEMINI_FREE_CHAT_MODELS:
+            models.append(model_id)
     return sorted(set(models))
 
 
