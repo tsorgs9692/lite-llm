@@ -50,6 +50,22 @@ def _three_keys(store):
 
 
 class TestFillFirst(unittest.TestCase):
+    def test_extra_model_routes_only_after_working_probe(self):
+        store, fake = seeded_store(), FakeUpstream()
+        row = add_key_row(store, provider="openrouter", deployment="or-1",
+                          model=OR_MODEL, priority=1)
+        extra = "vendor/actually-working:free"
+        store.update_key(row["id"], {
+            "discovered_models": [extra], "models_status": "verified",
+            "meta": {"model_probes": {extra: {"status": "failed"}}},
+        })
+        self.assertEqual(_router(store, fake).handle_chat(_payload("openrouter/" + extra)).status, 503)
+        self.assertEqual(fake.calls, [])
+        store.update_key(row["id"], {"meta": {"model_probes": {extra: {"status": "working"}}}})
+        fake.set_json("or-1", 200, ok_completion("OK"))
+        self.assertEqual(_router(store, fake).handle_chat(_payload("openrouter/" + extra)).status, 200)
+        self.assertEqual(fake.calls[0][0], "or-1")
+
     def test_lowest_priority_key_absorbs_everything(self):
         store, fake = seeded_store(), FakeUpstream()
         _three_keys(store)

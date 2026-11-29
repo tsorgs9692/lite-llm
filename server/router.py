@@ -43,6 +43,7 @@ from datetime import datetime, timezone
 
 from . import hooks as request_hooks
 from . import crypto
+from . import request_context
 from .error_rules import (
     Classification,
     classify,
@@ -291,7 +292,13 @@ class Router:
         for key in self.store.list_keys(provider=provider, active_only=True):
             key_model = key.get("model")
             if key_model and key_model != model:
-                continue  # this key serves a different model
+                # Discovered extras are requestable only after a real chat
+                # probe returned non-empty text on this exact key/model.
+                probes = (key.get("meta") or {}).get("model_probes") or {}
+                if ((key.get("models_status") or "") != "verified" or
+                        model not in (key.get("discovered_models") or []) or
+                        (probes.get(model) or {}).get("status") != "working"):
+                    continue
             lock = locks.get((provider, model, key.get("id")))
             if lock and is_locked(lock.get("locked_until")):
                 continue
@@ -329,6 +336,7 @@ class Router:
     def _attempt(
         self, provider: str, model: str, key: dict, body: dict, stream: bool
     ) -> _AttemptOutcome:
+        request_context.attempt_started.set(time.monotonic())
         deployment = key.get("litellm_deployment")
         if not deployment:
             return _AttemptOutcome(
@@ -558,6 +566,11 @@ class Router:
         )
 
     # -- success / failure bookkeeping --------------------------------------
+    @staticmethod
+    def _attempt_duration_ms() -> int | None:
+        started = request_context.attempt_started.get()
+        return max(0, round((time.monotonic() - started) * 1000)) if started is not None else None
+
     def _best_effort(self, label: str, fn) -> None:
         """Run one bookkeeping store call. Usage rows, lock rows and
         key patches are observability — a Supabase blip while
@@ -614,6 +627,8 @@ class Router:
                     "status_code": status,
                     "error_type": None,
                     "estimated": estimated,
+                    "request_id": request_context.request_id.get(),
+                    "duration_ms": self._attempt_duration_ms(),
                 }
             ),
         )
@@ -659,6 +674,8 @@ class Router:
                     "status_code": status,
                     "error_type": error_type,
                     "estimated": False,
+                    "request_id": request_context.request_id.get(),
+                    "duration_ms": self._attempt_duration_ms(),
                 }
             ),
         )

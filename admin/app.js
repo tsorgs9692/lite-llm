@@ -46,6 +46,8 @@
   "use strict";
   var cfg = window.GATEWAY_ADMIN_CONFIG || {};
   var API = (cfg.apiBaseUrl || "").replace(/\/$/, "") || "";
+  var guestMode = false;
+  var ownerCentralIntro = document.getElementById("central-intro").textContent;
   var SB_URL = (cfg.supabaseUrl || "").replace(/\/$/, "");
   var SB_ANON = cfg.supabaseAnonKey || "";
   var token = null; // access token (also persisted, see SESSION_KEY)
@@ -78,6 +80,8 @@
   var pollTimer = null;
   var countdownTimer = null;
   var dbCache = null; // last GET /api/admin/database payload
+  var diagnosticsCacheAt = 0;
+  var loadingAll = false;
   var settingsCache = {};
   // Stale-while-revalidate: each section's last payload, rendered
   // instantly on click while fresh data loads in the background.
@@ -157,6 +161,9 @@
   }
 
   async function api(path, opts, _retried) {
+    if (guestMode && path.indexOf("/api/admin/") === 0) {
+      path = path.replace("/api/admin/", "/api/guest/");
+    }
     opts = opts || {};
     opts.headers = Object.assign({ "Content-Type": "application/json" }, opts.headers || {});
     if (token) opts.headers["Authorization"] = "Bearer " + token;
@@ -169,7 +176,11 @@
       throw new Error("session expired — please sign in again");
     }
     var body = await res.json().catch(function () { return {}; });
-    if (!res.ok) throw new Error((body.error && body.error.message) || ("HTTP " + res.status));
+    if (!res.ok) {
+      var error = new Error((body.error && body.error.message) || ("HTTP " + res.status));
+      error.status = res.status;
+      throw error;
+    }
     return body;
   }
 
@@ -194,6 +205,10 @@
   }
 
   function showRoute(route) {
+    if (guestMode && ["providers", "database", "settings"].indexOf(route) !== -1) {
+      location.hash = "#/overview";
+      return;
+    }
     document.querySelectorAll("#nav .nav-btn").forEach(function (b) {
       b.classList.toggle("active", b.getAttribute("data-route") === route);
     });
@@ -203,7 +218,7 @@
     $("page-title").textContent = ROUTES[route];
     if (route === "usage") loadUsage();
     if (route === "database") loadDatabase();
-    if (route === "settings") loadSettings();
+    if (route === "settings") { loadSettings(); loadGuests(); }
     if (route === "providers") loadProviders();
     if (route === "keys") loadCentralKeys();
     if (route === "central") renderCentral();
@@ -235,6 +250,11 @@
   $("login-form").addEventListener("submit", async function (e) {
     e.preventDefault();
     $("login-error").textContent = "";
+    $("login-status").textContent = "Signing in…";
+    $("login-status").classList.add("busy");
+    var wakeTimer = setTimeout(function () {
+      $("login-status").textContent = "Waking gateway… Free service may take about a minute after idle time.";
+    }, 3500);
     var btn = e.target.querySelector("button[type=submit]");
     btn.disabled = true;
     btn.textContent = "Signing in…";
@@ -254,11 +274,15 @@
       refreshToken = data.refresh_token || null;
       tokenExpiresAt = Date.now() + ((data.expires_in || 3600) * 1000);
       email = em;
+      $("login-password").value = "";
       saveSession();
+      $("login-status").textContent = "Signed in.";
       enterApp();
     } catch (err) {
       $("login-error").textContent = "Sign-in failed: " + err.message;
     } finally {
+      clearTimeout(wakeTimer);
+      $("login-status").classList.remove("busy");
       btn.disabled = false;
       btn.textContent = "Sign in";
     }
@@ -281,10 +305,60 @@
     updateResetCountdown();
   }
 
+  function enterGuestMode() {
+    guestMode = true;
+    ["providers", "database", "settings"].forEach(function (route) {
+      var nav = document.querySelector('#nav [data-route="' + route + '"]');
+      if (nav) nav.classList.add("hidden");
+    });
+    $("custom-provider-section").classList.add("hidden");
+    $("render-sync-note").classList.add("hidden");
+    document.querySelectorAll(".owner-only").forEach(function (el) { el.classList.add("hidden"); });
+    document.querySelectorAll('#add-provider option[value="xai"], #add-provider option[value="custom"]')
+      .forEach(function (el) { el.disabled = true; });
+    $("page-title").textContent = "My workspace";
+    $("central-intro").textContent = "Create a personal central key for your app. It can use only your own upstream keys.";
+  }
+
   function signOut() {
     token = null;
     refreshToken = null;
     tokenExpiresAt = 0;
+    guestMode = false;
+    ["providers", "database", "settings"].forEach(function (route) {
+      var nav = document.querySelector('#nav [data-route="' + route + '"]');
+      if (nav) nav.classList.remove("hidden");
+    });
+    $("custom-provider-section").classList.remove("hidden");
+    $("render-sync-note").classList.remove("hidden");
+    $("central-intro").textContent = ownerCentralIntro;
+    $("guest-once-password").textContent = "";
+    $("guest-once-email").textContent = "";
+    show($("guest-once"), false);
+    $("central-once-key").textContent = "";
+    show($("central-once"), false);
+    dbCache = null;
+    centralModelsCache = null;
+    sectionCache = { providers: null, usage: null, settings: null };
+    centralKeysCache = null;
+    keysCache = [];
+    diagnosticsCacheAt = 0;
+    expandedKeys = {};
+    verifyingKeys = {};
+    ["ov-keys-body", "keys-body", "ov-recent", "usage-recent", "usage-by-provider",
+     "usage-by-model", "central-keys-body", "settings-table", "locks-body", "guests-body"]
+      .forEach(function (id) { $(id).innerHTML = ""; });
+    ["db-detail-body", "db-tables"].forEach(function (id) { $(id).innerHTML = ""; });
+    show($("db-detail"), false);
+    $("login-status").textContent = "";
+    ["quota-list", "providers-grid", "diag-errors", "diag-traces", "central-models-list"]
+      .forEach(function (id) { $(id).textContent = ""; });
+    ["ov-keys", "ov-requests", "ov-provider", "ov-fallbacks", "us-requests",
+     "us-tokens-in", "us-tokens-out", "us-cost", "diag-success", "diag-failed"]
+      .forEach(function (id) { $(id).textContent = "–"; });
+    document.querySelectorAll(".owner-only").forEach(function (el) { el.classList.remove("hidden"); });
+    document.querySelectorAll('#add-provider option[value="xai"], #add-provider option[value="custom"]')
+      .forEach(function (el) { el.disabled = false; });
     saveSession();
     if (pollTimer) clearInterval(pollTimer);
     if (countdownTimer) clearInterval(countdownTimer);
@@ -303,12 +377,26 @@
   // Parallel (was: health, then overview, sequential) and skipped
   // while the tab is hidden — a background tab needs no fresh data.
   async function loadAll() {
-    if (document.hidden) return;
+    if (document.hidden || loadingAll) return;
+    loadingAll = true;
+    setPill($("pill-gateway"), "gateway: connecting…", "mut");
+    var wakeTimer = setTimeout(function () {
+      setPill($("pill-gateway"), "gateway: waking…", "warn");
+      banner("Waking gateway… Render Free can take about a minute after 15 minutes idle.", "info");
+    }, 3500);
     try {
-      var results = await Promise.all([
-        api("/api/admin/health"),
-        api("/api/admin/overview"),
-      ]);
+      var results;
+      try {
+        results = await Promise.all([
+          api("/api/admin/health"), api("/api/admin/overview"),
+        ]);
+      } catch (err) {
+        if (err.status !== 403 || guestMode) throw err;
+        enterGuestMode();
+        results = await Promise.all([
+          api("/api/admin/health"), api("/api/admin/overview"),
+        ]);
+      }
       var health = results[0];
       setPill($("pill-gateway"), "gateway: ok", "ok");
       setPill($("pill-supabase"), "supabase: " + (health.supabase ? "connected" : "down"),
@@ -316,11 +404,20 @@
       renderSyncNote(health.render_sync);
       banner("");
       renderOverview(results[1]);
+      if (Date.now() - diagnosticsCacheAt > 60000) {
+        diagnosticsCacheAt = Date.now();
+        api("/api/admin/diagnostics").then(renderDiagnostics).catch(function () {
+          diagnosticsCacheAt = 0;
+        });
+      }
     } catch (err) {
       setPill($("pill-gateway"), "gateway: unreachable", "bad");
       setPill($("pill-supabase"), "supabase: unknown", "mut");
       banner("Backend unreachable: " + err.message +
         " — the gateway sleeps after 15 min idle on Render free; wait ~30 s and it recovers on its own.", "error");
+    } finally {
+      clearTimeout(wakeTimer);
+      loadingAll = false;
     }
   }
 
@@ -380,7 +477,7 @@
     if (!disc) return "";
     if (disc.status === "verified") {
       var n = (disc.models || []).length;
-      var s = " Found " + n + " free model" + (n === 1 ? "" : "s") + " for this key.";
+      var s = " Listed " + n + " candidate model" + (n === 1 ? "" : "s") + ". A listing does not prove a chat response.";
       return disc.saved === false && disc.save_error ? s + " " + disc.save_error : s;
     }
     var s2 = " Model check failed: " + (disc.error || "unknown reason") + ".";
@@ -392,14 +489,30 @@
   // that re-runs the check live.
   function modelDetailHtml(k) {
     var models = k.discovered_models || [];
+    var probes = k.model_probes || {};
+    var visibleModels = Array.from(new Set(Object.keys(probes).concat(models)));
+    var rank = { working: 0, failed: 1, skipped: 2, untested: 3 };
+    visibleModels.sort(function (a, b) {
+      return (rank[(probes[a] || {}).status || "untested"] -
+              rank[(probes[b] || {}).status || "untested"]) || a.localeCompare(b);
+    });
     var status = k.models_status || "unverified";
-    var head = '<b>Free models on this key</b> ';
+    var working = Object.keys(probes).filter(function (m) { return probes[m].status === "working"; }).length;
+    var head = '<b>Model responses</b> <span class="muted">' + working + " responded on last test · " + models.length + ' listed</span><br>';
     var body;
-    if (status === "verified" && models.length) {
-      var shown = models.slice(0, 60);
+    if (status === "verified" && visibleModels.length) {
+      var shown = visibleModels.slice(0, 60);
       body = shown.map(function (m) {
-        return '<span class="chip">' + esc(m) + "</span>";
-      }).join(" ") + (models.length > 60 ? ' <span class="muted">+' + (models.length - 60) + " more</span>" : "");
+        var result = probes[m] || {};
+        var state = result.status || "untested";
+        if (state === "working" && result.checked_at &&
+            Date.now() - Date.parse(result.checked_at) > 86400000) state = "stale";
+        return '<span class="chip ' + esc(state) + '" title="' + esc(state +
+          (result.http_status ? " · HTTP " + result.http_status : "") +
+          (result.latency_ms ? " · " + result.latency_ms + " ms" : "") +
+          (result.checked_at ? " · tested " + result.checked_at : "")) + '">' +
+          esc(m) + " · " + esc(state) + "</span>";
+      }).join(" ") + (visibleModels.length > 60 ? ' <span class="muted">+' + (visibleModels.length - 60) + " more</span>" : "");
     } else if (status === "verified") {
       body = '<span class="muted">No free models found for this key.</span>';
     } else if (status === "failed") {
@@ -409,7 +522,8 @@
     }
     var when = k.models_verified_at ? ' <span class="muted">Checked ' + esc(k.models_verified_at) + ".</span>" : "";
     return '<div class="model-detail">' + head + body + when +
-      ' <button class="small" data-verify="' + esc(k.id) + '">Verify</button></div>';
+      ' <button class="small" data-verify="' + esc(k.id) + '">Refresh list</button>' +
+      ' <button class="small" data-probe="' + esc(k.id) + '">Test next 3 responses</button></div>';
   }
 
   function renderOverview(overview) {
@@ -460,7 +574,13 @@
     }).join("") || '<p class="muted">No keys yet.</p>';
     // Full keys table (Keys page) shares the same data.
     var rows = [];
-    groupByProvider(keys).forEach(function (g) {
+    var search = ($("keys-search").value || "").trim().toLowerCase();
+    var status = $("keys-status").value;
+    var filtered = keys.filter(function (k) {
+      var haystack = [k.provider, k.label, k.litellm_deployment, k.model, k.key_last4].join(" ").toLowerCase();
+      return (!search || haystack.indexOf(search) !== -1) && (status === "all" || k.status === status);
+    });
+    groupByProvider(filtered).forEach(function (g) {
       rows.push('<tr><td colspan="8"><b>' + esc(g.provider) + "</b> — " + g.keys.length +
         " key" + (g.keys.length === 1 ? "" : "s") + "</td></tr>");
       g.keys.forEach(function (k) {
@@ -486,8 +606,11 @@
         }
       });
     });
-    $("keys-body").innerHTML = rows.join("") || '<tr><td colspan="8" class="muted">No keys yet.</td></tr>';
+    $("keys-body").innerHTML = rows.join("") || '<tr><td colspan="8" class="muted">No matching keys.</td></tr>';
   }
+
+  $("keys-search").addEventListener("input", function () { renderQuota(keysCache); });
+  $("keys-status").addEventListener("change", function () { renderQuota(keysCache); });
 
   function renderCombos(combos) {
     $("combos-list").innerHTML = combos.map(function (c) {
@@ -508,7 +631,7 @@
     if (!btn) return;
     var id = btn.getAttribute("data-test") || btn.getAttribute("data-toggle") ||
              btn.getAttribute("data-rotate") || btn.getAttribute("data-delete") ||
-             btn.getAttribute("data-models") || btn.getAttribute("data-verify");
+             btn.getAttribute("data-models") || btn.getAttribute("data-verify") || btn.getAttribute("data-probe");
     if (!id) return;
     btn.disabled = true;
     try {
@@ -521,6 +644,13 @@
         await api("/api/admin/keys/" + encodeURIComponent(id) + "/verify",
                   { method: "POST", body: "{}" });
         loadAll();
+      } else if (btn.hasAttribute("data-probe")) {
+        var probed = await api("/api/admin/keys/" + encodeURIComponent(id) + "/probe",
+                               { method: "POST", body: "{}" });
+        await loadAll();
+        var results = (probed.probe && probed.probe.tested) || [];
+        banner("Tested " + results.length + " response(s). " +
+          ((probed.probe && probed.probe.remaining) || 0) + " listed models remain untested.", "info");
       } else if (btn.hasAttribute("data-models")) {
         if (expandedKeys[id]) { delete expandedKeys[id]; loadAll(); return; }
         expandedKeys[id] = true;
@@ -584,6 +714,10 @@
 
   $("ov-add-key-btn").addEventListener("click", function () { location.hash = "#/keys"; setTimeout(function () { $("add-key").focus(); }, 50); });
   $("ov-all-keys-btn").addEventListener("click", function () { location.hash = "#/keys"; });
+  $("ov-central-key-btn").addEventListener("click", function () {
+    location.hash = "#/keys";
+    setTimeout(function () { $("central-name").focus(); }, 50);
+  });
 
   // --- Add key / custom provider ---
   $("add-key-form").addEventListener("submit", async function (e) {
@@ -613,10 +747,17 @@
       // The banner is set AFTER loadAll() because a successful
       // refresh clears it (see loadAll).
       var sync = renderSyncBanner(added && added.render_sync);
-      var msg = "Key added — it is in rotation now." +
+      var msg = (added.is_active ? "Key added — it is in rotation now." :
+        "Key saved but disabled: its first real model response did not pass. Review Models before enabling.") +
         (sync[0] ? " " + sync[0] : "") + discoveryMsg(added && added.discovery);
+      if (added && added.probe && added.probe.tested && added.probe.tested.length) {
+        msg += " Real response: " + added.probe.tested[0].model +
+          " — " + added.probe.tested[0].status + ".";
+      }
+      if (added && added.id) expandedKeys[added.id] = true;
       await loadAll();
       banner(msg, sync[1]);
+      location.hash = "#/keys";
     } catch (err) { $("form-error").textContent = err.message; }
     finally { btn.disabled = false; }
   });
@@ -768,26 +909,37 @@
     var period = $("usage-period").value;
     var cached = sectionCache.usage;
     if (cached && cached.period === period) renderUsage(cached.data);
-    fillRecentFromCache();
     setRefreshing(true);
     try {
-      var data = await api("/api/admin/usage?period=" + encodeURIComponent(period));
+      var results = await Promise.all([
+        api("/api/admin/usage?period=" + encodeURIComponent(period)),
+        api("/api/admin/diagnostics"),
+      ]);
+      var data = results[0];
       sectionCache.usage = { period: period, data: data };
       renderUsage(data);
-      if (dbCache) {
-        fillRecentFromCache();
-      } else {
-        loadDatabase(true).then(function () { fillRecentFromCache(); });
-      }
+      renderDiagnostics(results[1]);
     } catch (err) {
       banner("Could not load usage: " + err.message, "error");
     } finally { setRefreshing(false); }
   }
 
-  function fillRecentFromCache() {
-    if (!dbCache) return;
-    var hist = (dbCache.tables || []).find(function (x) { return x.name === "usage_history"; });
-    renderRecentRows($("usage-recent"), hist ? hist.rows : [], 6);
+  function renderDiagnostics(data) {
+    diagnosticsCacheAt = Date.now();
+    $("diag-success").textContent = data.successful + " / " + data.sample_size;
+    $("diag-failed").textContent = data.failed + " / " + data.sample_size;
+    var errors = data.errors || {};
+    $("diag-errors").textContent = Object.keys(errors).map(function (key) {
+      return key + ": " + errors[key];
+    }).join(" · ") || "No failed attempts in this sample.";
+    $("diag-traces").innerHTML = (data.fallback_traces || []).map(function (trace) {
+      return '<div class="trace"><b>Request ' + esc(String(trace.request_id).slice(0, 8)) + '</b> · ' +
+        (trace.steps || []).map(function (step) {
+          return esc(step.provider + "/" + step.model + " (" + step.status_code +
+            (step.duration_ms == null ? "" : ", " + step.duration_ms + " ms") + ")");
+        }).join(" → ") + "</div>";
+    }).join("");
+    renderRecentRows($("usage-recent"), data.attempts || [], 25);
   }
 
   function renderUsage(data) {
@@ -795,7 +947,7 @@
     $("us-requests").textContent = t.requests ?? "–";
     $("us-tokens-in").textContent = t.tokens_in ?? "–";
     $("us-tokens-out").textContent = t.tokens_out ?? "–";
-    $("us-cost").textContent = "$" + Number(t.cost_usd || 0).toFixed(4);
+    $("us-cost").textContent = "Not tracked";
     $("usage-by-provider").innerHTML = Object.keys(data.by_provider || {}).map(function (k) {
       var v = data.by_provider[k];
       return "<tr><td>" + esc(k) + "</td><td class=\"num\">" + v.requests + "</td><td class=\"num\">" +
@@ -815,12 +967,14 @@
     tbody.innerHTML = list.map(function (r) {
       var ok = r.status_code >= 200 && r.status_code < 300;
       return "<tr><td>" + esc((r.created_at || "").replace("T", " ").slice(0, 19)) + "</td>" +
+        '<td class="mono" title="' + esc(r.request_id || "") + '">' + esc((r.request_id || "–").slice(0, 8)) + "</td>" +
         "<td class=\"mono\">" + esc(r.provider) + "/" + esc(r.model) + "</td>" +
+        '<td class="num">' + (r.duration_ms == null ? "–" : esc(r.duration_ms) + " ms") + "</td>" +
         "<td class=\"num\">" + (r.prompt_tokens == null ? "–" : r.prompt_tokens) + "</td>" +
         "<td class=\"num\">" + (r.completion_tokens == null ? "–" : r.completion_tokens) + "</td>" +
         "<td>" + (ok ? "ok" : esc(r.status_code)) + "</td>" +
         "<td>" + esc(r.error_type || "") + "</td></tr>";
-    }).join("") || '<tr><td colspan="6" class="muted">No requests yet.</td></tr>';
+    }).join("") || '<tr><td colspan="8" class="muted">No requests yet.</td></tr>';
     // Overview mini-table reuses the same rows (5 columns).
     var ov = $("ov-recent");
     if (ov) {
@@ -922,6 +1076,54 @@
       return "<tr><td>" + esc(r[0]) + "</td><td class=\"mono\">" + esc(r[1]) + "</td></tr>";
     }).join("");
   }
+
+  async function loadGuests() {
+    try {
+      var data = await api("/api/admin/guests");
+      $("guests-body").innerHTML = (data.guests || []).map(function (g) {
+        return "<tr><td>" + esc(g.email) + "</td><td>" +
+          (g.is_active ? "Active" : "Disabled") + "</td><td>" +
+          (g.is_active ? '<button class="small danger" data-disable-guest="' + esc(g.user_id) + '">Disable</button>' : "–") +
+          "</td></tr>";
+      }).join("") || '<tr><td colspan="3" class="muted">No personal logins yet.</td></tr>';
+    } catch (err) {
+      $("guests-body").innerHTML = '<tr><td colspan="3" class="error">Could not load personal workspaces. Apply migration 005 if needed.</td></tr>';
+    }
+  }
+
+  $("guest-create-form").addEventListener("submit", async function (event) {
+    event.preventDefault();
+    var button = event.target.querySelector("button[type=submit]");
+    button.disabled = true;
+    $("guest-error").textContent = "";
+    show($("guest-once"), false);
+    try {
+      var created = await api("/api/admin/guests", {
+        method: "POST", body: JSON.stringify({ email: $("guest-email").value.trim() }),
+      });
+      $("guest-once-email").textContent = created.email;
+      $("guest-once-password").textContent = created.password;
+      $("guest-email").value = "";
+      show($("guest-once"), true);
+      loadGuests();
+    } catch (err) { $("guest-error").textContent = err.message; }
+    finally { button.disabled = false; }
+  });
+
+  $("guest-copy").addEventListener("click", function () {
+    copyText($("guest-once-password").textContent, this);
+  });
+
+  $("guests-body").addEventListener("click", async function (event) {
+    var button = event.target.closest("button[data-disable-guest]");
+    if (!button || !confirm("Disable this login and its central keys immediately?")) return;
+    button.disabled = true;
+    try {
+      await api("/api/admin/guests/" + encodeURIComponent(button.getAttribute("data-disable-guest")) + "/disable",
+                { method: "POST", body: "{}" });
+      loadGuests();
+    } catch (err) { alert("Could not disable login: " + err.message); button.disabled = false; }
+  });
 
   $("paid-fallback-toggle").addEventListener("change", async function (e) {
     try {

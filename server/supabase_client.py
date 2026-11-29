@@ -239,6 +239,19 @@ class SupabaseClient:
         except Exception:  # noqa: BLE001 — any failure means "not verified"
             return None
 
+    def create_user(self, email: str, password: str) -> dict:
+        """Owner-issued credential. GoTrue admin API; service key stays server-side."""
+        result = self._request(
+            "POST", "/auth/v1/admin/users",
+            body={"email": email, "password": password, "email_confirm": True},
+        )
+        if not isinstance(result, dict) or not result.get("id"):
+            raise SupabaseError("Auth user creation returned no user id")
+        return result
+
+    def delete_user(self, user_id: str) -> None:
+        self._request("DELETE", "/auth/v1/admin/users/" + urllib.parse.quote(user_id, safe=""))
+
     def count(self, table: str, *, filters: dict | None = None, strict: bool = False) -> int:
         """Exact row count via Prefer: count=exact (Content-Range header).
 

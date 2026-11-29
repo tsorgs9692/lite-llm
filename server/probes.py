@@ -1,0 +1,43 @@
+"""Small real chat probes. Listing a model is not evidence it responds.
+
+Only free-tier providers are eligible; paid/custom providers are never probed
+automatically. A probe sends a short prompt, caps output at eight tokens, and
+stores status/latency only, never prompt or response content.
+"""
+from __future__ import annotations
+
+import time
+
+from .providers import resolve_chat_endpoint
+from .upstream import UpstreamClient, UpstreamError
+
+FREE_PROVIDERS = frozenset({"openrouter", "nvidia_nim", "gemini"})
+
+
+def probe_model(provider: str, model: str, key: str, *, timeout: int = 12) -> dict:
+    if provider not in FREE_PROVIDERS or (provider == "openrouter" and not model.endswith(":free")):
+        return {"status": "skipped", "reason": "automatic probes are limited to free-tier models"}
+    started = time.monotonic()
+    try:
+        base, bare, auth = resolve_chat_endpoint(provider, model, {})
+        response = UpstreamClient(timeout=timeout).chat_completions(
+            deployment="model-probe", provider=provider, model=bare,
+            api_key=key, api_base=base, auth_header=auth,
+            payload={"messages": [{"role": "user", "content": "Reply with OK."}], "max_tokens": 8},
+        )
+        data = response.json()
+        choices = data.get("choices") or []
+        message = choices[0].get("message") if choices and isinstance(choices[0], dict) else None
+        content = message.get("content") if isinstance(message, dict) else None
+        # Some reasoning models return an empty content but non-empty reasoning.
+        # They have not delivered usable chat text for this check.
+        working = response.status == 200 and isinstance(content, str) and bool(content.strip())
+        return {
+            "status": "working" if working else "failed",
+            "http_status": response.status,
+            "latency_ms": round((time.monotonic() - started) * 1000),
+        }
+    except (UpstreamError, ValueError, OSError):
+        return {"status": "failed", "reason": "provider could not complete the probe",
+                "latency_ms": round((time.monotonic() - started) * 1000)}
+

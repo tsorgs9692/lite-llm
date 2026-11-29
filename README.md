@@ -29,7 +29,7 @@ key is shown exactly once, at creation).
 **Private by design:** this repo is PUBLIC (since 2026-11-28) but holds
 gateway config only, never secrets — no API key, token or password is
 ever committed. The config still describes whose keys are pooled, and
-the admin panel itself is for the owner only (Supabase Auth login).
+the panel uses Supabase Auth for the owner and owner-issued guest logins.
 
 ## The free stack ($0, no card)
 
@@ -58,7 +58,10 @@ the admin panel itself is for the owner only (Supabase Auth login).
 2. In the SQL editor, run `supabase/migrations/001_gateway.sql`,
    then `supabase/migrations/002_gateway.sql`, then
    `supabase/migrations/003_gateway.sql`, then
-   `supabase/migrations/004_gateway.sql` **in order**. 001 creates
+   `supabase/migrations/004_gateway.sql`, then
+   `supabase/migrations/005_guests.sql` **in order**. Apply 005 before deploying
+   this version of the gateway: it adds guest ownership columns and request
+   trace columns used on every chat request. 001 creates
    `provider_keys`, `model_locks`, `usage_history`, `usage_ledger`,
    `combos` and `admin_settings`; 002 adds the `providers` and `admins`
    tables plus key metadata columns — with RLS on and **no policies
@@ -74,6 +77,8 @@ the admin panel itself is for the owner only (Supabase Auth login).
    004 not having run yet — adds and tests still work, and the
    panel says the columns are missing — but discovered models and
    test timestamps are not persisted until you run it.
+   Migration 005 keeps existing keys in the owner pool (`owner_user_id` is
+   NULL); it adds invite-only guest accounts and per-request diagnostics.
 3. Create the ONE admin user: Authentication → Users → Add user
    (custom email + password). Then, in the SQL editor, register them:
    `insert into public.admins (user_id, email) values ('<the user's
@@ -142,13 +147,14 @@ the admin panel itself is for the owner only (Supabase Auth login).
    Settings → API Keys). Without it the mirror stays off and the
    panel says so. Note: changing env vars redeploys the gateway
    (~30–60 s cold start on the free tier).
-   **Free-model discovery (2026-11-28):** when a key is added, the
-   gateway also checks the provider's models endpoint with that
-   key and attaches the free models it can use (OpenRouter: only
-   `:free` models; NVIDIA: all listed; Gemini: `generateContent`
-   models). Click **Models** on a key row to see them, or
-   **Verify** to re-check. A failed check never blocks the add —
-   the key still works from its default model. **Test dot:** the
+   **Model response checks:** a provider's model list is only a candidate
+   list. Adding a key sends one tiny real chat probe to its default model.
+   If it does not return usable text, the new key is saved **disabled** so
+   it cannot break routing. Click **Models** to see working/failed/untested
+   separately; **Test next 3 responses** probes a bounded batch. Each probe
+   uses a provider request. Paid and custom providers are never automatically
+   probed. Only discovered extras with a successful response are advertised
+   to clients. **Test dot:** the
    dot before a key's label is its last test result — green =
    passed, red = failed (hover for the reason), grey = never
    tested. It is stored on the key row, so it survives reloads.
@@ -161,6 +167,20 @@ the admin panel itself is for the owner only (Supabase Auth login).
    it is never shown again and only its SHA-256 hash + last4 are
    stored. Each key can be revoked on its own. Design + provider
    research: `docs/api-keys-design.md`.
+
+### Invite a friend to a personal workspace
+
+After migration 005, sign in as the owner and open **Settings → Personal
+workspaces**. Enter the friend's email and create a login. The panel shows
+a generated password once; copy it and share it privately. No email is sent
+and public registration remains disabled. The friend signs in on the same
+admin page, adds their own upstream key, creates their own central key, and
+uses that key in their client. Their requests route only through their own
+keys; owner keys are never part of the friend's fallback chain, and friend
+keys never enter the owner's chain. The owner can disable the friend's login
+and central-key access immediately from Settings. The friend can manage only
+free-tier providers; global settings, paid controls and the Database browser
+are unavailable to personal accounts.
 
 ### 4. Use it
 

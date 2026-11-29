@@ -53,10 +53,16 @@ def build_models_list(store) -> list[dict]:
     # Installed providers: only these can serve a request. A combo
     # step for a provider with no active key is never requestable —
     # listing it lets a client pick a model that always 503s.
-    installed = {str(k.get("provider") or "") for k in store.list_keys(active_only=True)}
+    keys = store.list_keys(active_only=True)
 
     def step_usable(step: str) -> bool:
-        return str(step).partition("/")[0] in installed
+        provider, _, model = str(step).partition("/")
+        return any(k.get("provider") == provider and (
+            k.get("model") == model or
+            ((k.get("models_status") or "") == "verified" and
+             model in (k.get("discovered_models") or []) and
+             ((k.get("meta") or {}).get("model_probes") or {}).get(model, {}).get("status") == "working")
+        ) for k in keys)
 
     # 1. The chain, then its usable steps in fallback order.
     if default and any(step_usable(s) for s in steps):
@@ -68,7 +74,6 @@ def build_models_list(store) -> list[dict]:
     # 2. Per-key models + verified discovered extras, grouped by
     # provider in chain order (then alphabetical), keys by priority.
     provider_order = [str(s).partition("/")[0] for s in steps]
-    keys = store.list_keys(active_only=True)
     extras = sorted({str(k.get("provider") or "") for k in keys} - set(provider_order))
     provider_order = provider_order + extras
     keys.sort(
@@ -83,8 +88,10 @@ def build_models_list(store) -> list[dict]:
         if provider and model:
             add(f"{provider}/{model}")
         if (key.get("models_status") or "") == "verified":
+            probes = (key.get("meta") or {}).get("model_probes") or {}
             for discovered in key.get("discovered_models") or []:
-                if isinstance(discovered, str) and discovered:
+                if (isinstance(discovered, str) and discovered and
+                        (probes.get(discovered) or {}).get("status") == "working"):
                     add(f"{provider}/{discovered}")
 
     # 3. Any other combo, sorted — only when at least one of its

@@ -355,6 +355,17 @@ td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
 td.mono, .mono { font-size: 11px; overflow-wrap: anywhere; }
 #views [data-view="keys"] .table-wrap { max-height: min(68vh, 760px); }
 #views [data-view="keys"] table { min-width: 1120px; }
+.key-filters { display: flex; flex-wrap: wrap; align-items: end; gap: 12px; margin: 0 0 14px; }
+.key-filters label { display: grid; gap: 5px; min-width: 190px; color: var(--muted); font-size: 11px; font-weight: 650; }
+.key-filters label:first-child { flex: 1; max-width: 400px; }
+.key-filters input, .key-filters select { width: 100%; }
+.chip.working { border-color: var(--ok); background: var(--ok-soft); color: var(--ok); }
+.chip.failed { border-color: var(--danger); background: var(--danger-soft); color: var(--danger); }
+.chip.stale { border-color: var(--warn); background: var(--warn-soft); color: var(--warn); }
+.diagnostic-tiles { max-width: 520px; margin: 12px 0; }
+.diagnostic-errors { margin: 10px 0 18px; }
+.diagnostic-traces { display: grid; gap: 8px; margin: 8px 0 16px; }
+.diagnostic-traces .trace { padding: 10px 13px; border-left: 3px solid #cba86c; background: var(--surface); color: var(--text); font-size: 11px; overflow-wrap: anywhere; }
 #views [data-view="usage"] table { min-width: 640px; }
 #views [data-view="providers"] table { min-width: 780px; }
 #views [data-view="overview"] table { min-width: 670px; }
@@ -469,6 +480,9 @@ form.stack button.primary { min-width: 145px; }
 #view-login form.stack input { min-height: 46px; }
 #view-login form.stack button { width: 100%; min-height: 44px; margin-top: 2px; font-size: 13px; }
 #view-login #login-error:empty { display: none; }
+#login-status:empty { display: none; }
+#login-status.busy::before { display: inline-block; width: 12px; height: 12px; margin-right: 8px; border: 2px solid var(--border); border-top-color: var(--accent); border-radius: 50%; vertical-align: -2px; animation: spin .8s linear infinite; content: ""; }
+@keyframes spin { to { transform: rotate(360deg); } }
 #view-login > p:last-child { margin: 21px 0 0; padding-top: 18px; border-top: 1px solid var(--border); font-size: 10px; line-height: 1.65; }
 
 @media (max-width: 1000px) {

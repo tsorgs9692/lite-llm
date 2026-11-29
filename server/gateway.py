@@ -48,15 +48,18 @@ import logging
 import threading
 import time
 import urllib.parse
+import uuid
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from . import crypto
-from .admin_api import AdminAPI
+from .admin_api import AdminAPI, GuestAPI
 from .config import Config
 from .render_sync import RenderSync
+from . import request_context
 from .router import Router
 from .store import Store, StoreError
+from .guest_store import GuestStore, OwnerStore
 from .upstream import UpstreamClient, UpstreamError
 
 log = logging.getLogger("lite-llm.gateway")
@@ -111,6 +114,7 @@ class Gateway:
     def __init__(self, config: Config, store: Store) -> None:
         self.config = config
         self.store = store
+        self.owner_store = OwnerStore(store)
         self.upstream = UpstreamClient(timeout=config.request_timeout)
         from .supabase_client import SupabaseClient
 
@@ -124,7 +128,7 @@ class Gateway:
             # normally answers in <1 s; 10 s is still generous.
             timeout=10,
         )
-        self.router = Router(store, self.upstream, config.encryption_key)
+        self.router = Router(self.owner_store, self.upstream, config.encryption_key)
         # Dashboard -> Render env-var mirror (server/render_sync.py).
         # Always constructed; enabled is False without a token, and
         # the admin panel reports that state instead of failing.
@@ -134,7 +138,7 @@ class Gateway:
             base_url=config.render_api_base,
         )
         self.admin = AdminAPI(
-            store, self.supabase, config.encryption_key, render_sync=self.render_sync
+            self.owner_store, self.supabase, config.encryption_key, render_sync=self.render_sync
         )
         # The central client key: the LITELLM_MASTER_KEY env value.
         # (The name is kept so the Render env contract does not
@@ -150,12 +154,12 @@ class Gateway:
         auth = headers.get("Authorization", "")
         return auth[7:] if auth.lower().startswith("bearer ") else ""
 
-    def _client_key_valid(self, token: str) -> bool:
+    def _client_principal(self, token: str) -> dict | None:
         if not token:
-            return False
+            return None
         # 1) The master key (Render env) — unchanged, break-glass.
         if self.master_key and hmac.compare_digest(token, self.master_key):
-            return True
+            return {"scope": "owner"}
         # 2) A dashboard-generated central key (migration 003). The
         #    store lookup is by SHA-256 hash — the full key is never
         #    stored, and the hash is what the admin API saved at
@@ -166,22 +170,34 @@ class Gateway:
             row = self.store.find_central_key_by_hash(crypto.sha256_hex(token))
         except StoreError as exc:
             log.debug("central-keys lookup failed: %s", exc)
-            return False
+            return None
         if row is None:
-            return False
+            return None
         expires_at = row.get("expires_at")
         if expires_at:
             try:
                 if datetime.fromisoformat(str(expires_at)) <= datetime.now(UTC):
-                    return False
+                    return None
             except ValueError:
-                return False
+                return None
+        guest_id = row.get("owner_user_id")
+        if guest_id:
+            try:
+                guest = self.store.get_guest(str(guest_id))
+            except StoreError:
+                return None
+            if not guest or not guest.get("is_active"):
+                return None
         # Best-effort use stamp: a failed touch never fails the request.
         try:
             self.store.touch_central_key(str(row["id"]))
         except StoreError as exc:
             log.debug("central key touch failed: %s", exc)
-        return True
+        return {"scope": "guest", "user_id": str(guest_id)} if guest_id else {"scope": "owner"}
+
+    def _client_key_valid(self, token: str) -> bool:
+        """Compatibility helper for existing auth checks and tests."""
+        return self._client_principal(token) is not None
 
     def _unauthorized(self) -> tuple[int, dict, bytes]:
         body = json.dumps(
@@ -190,7 +206,7 @@ class Gateway:
         return 401, {"Content-Type": "application/json"}, body
 
     # -- /v1/models ----------------------------------------------------------
-    def models_list(self) -> list[dict]:
+    def models_list(self, store=None) -> list[dict]:
         """Models a central-key client may request — see
         server/models.py. The old list returned deployment ids
         (or-1, nvidia, gemini) that the router could never resolve
@@ -198,7 +214,7 @@ class Gateway:
         chain first."""
         from .models import build_models_list
 
-        return build_models_list(self.store)
+        return build_models_list(store or self.owner_store)
 
 
 def make_handler(gateway: Gateway):
@@ -316,6 +332,8 @@ def make_handler(gateway: Gateway):
             parsed = urllib.parse.urlparse(self.path)
             path = parsed.path
             query = urllib.parse.parse_qs(parsed.query)
+            trace_token = request_context.request_id.set(
+                str(uuid.uuid4()) if path == "/v1/chat/completions" else None)
             try:
                 if path == "/health":
                     self._health()
@@ -323,6 +341,8 @@ def make_handler(gateway: Gateway):
                     self._public_config()
                 elif path.startswith("/api/admin/"):
                     self._admin(method, path, query)
+                elif path.startswith("/api/guest/"):
+                    self._guest(method, path, query)
                 elif path == "/v1/chat/completions" and method == "POST":
                     self._chat()
                 elif path == "/v1/models" and method == "GET":
@@ -370,6 +390,7 @@ def make_handler(gateway: Gateway):
                     except (BrokenPipeError, ConnectionResetError):
                         pass
             finally:
+                request_context.request_id.reset(trace_token)
                 log.info(
                     "%s %s -> %.0f ms", method, path, (time.monotonic() - started) * 1000
                 )
@@ -425,6 +446,24 @@ def make_handler(gateway: Gateway):
             headers.update(cors)
             self._send_bytes(status, headers, body)
 
+        def _guest(self, method: str, path: str, query: dict) -> None:
+            cors = self._cors_headers(self.headers.get("Origin"))
+            bearer = gateway._bearer_token(self.headers)
+            user = gateway.supabase.verify_user(bearer) if bearer else None
+            if not user:
+                self._send_json(401, {"error": {"message": "invalid or expired token", "code": 401}}, cors)
+                return
+            try:
+                scoped = GuestStore(gateway.store, str(user["id"]))
+                personal = GuestAPI(scoped, gateway.store, gateway.supabase, config.encryption_key)
+                status, headers, body = personal.dispatch(
+                    method, path, query, dict(self.headers), self._read_body())
+            except StoreError:
+                self._send_json(503, {"error": {"message": "personal workspace unavailable", "code": 503}}, cors)
+                return
+            headers.update(cors)
+            self._send_bytes(status, headers, body)
+
         def _chat(self) -> None:
             """Concurrency guard around _chat_inner: at most
             MAX_CONCURRENT_CHATS in flight; the rest get an
@@ -467,7 +506,8 @@ def make_handler(gateway: Gateway):
                 )
                 return
             token = gateway._bearer_token(self.headers)
-            if not gateway._client_key_valid(token):
+            principal = gateway._client_principal(token)
+            if not principal:
                 # Belt and braces for chunked bodies (no
                 # Content-Length, so _read_body read nothing):
                 # close the connection so the proxy does not wait
@@ -484,7 +524,10 @@ def make_handler(gateway: Gateway):
             if not isinstance(payload, dict):
                 self._send_json(400, {"error": {"message": "body must be a JSON object", "code": 400}})
                 return
-            result = gateway.router.handle_chat(payload)
+            router = gateway.router if principal["scope"] == "owner" else Router(
+                GuestStore(gateway.store, principal["user_id"]),
+                gateway.upstream, config.encryption_key)
+            result = router.handle_chat(payload)
             if result.stream is not None:
                 self._response_started = True
                 self.send_response(result.status)
@@ -521,14 +564,17 @@ def make_handler(gateway: Gateway):
 
         def _models(self) -> None:
             token = gateway._bearer_token(self.headers)
-            if not gateway._client_key_valid(token):
+            principal = gateway._client_principal(token)
+            if not principal:
                 # A GET normally has no body, but if one arrives
                 # unread the proxy can hang the same way as _chat.
                 self.close_connection = True
                 status, headers, body = gateway._unauthorized()
                 self._send_bytes(status, headers, body)
                 return
-            self._send_json(200, {"object": "list", "data": gateway.models_list()})
+            store = gateway.owner_store if principal["scope"] == "owner" else GuestStore(
+                gateway.store, principal["user_id"])
+            self._send_json(200, {"object": "list", "data": gateway.models_list(store)})
 
     return Handler
 

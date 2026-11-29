@@ -68,11 +68,28 @@ class TestModelsList(unittest.TestCase):
                     "nvidia/nemotron-3-ultra-550b-a55b:free",
                 ],
                 "models_status": "verified",
+                "meta": {"model_probes": {
+                    "meta/llama-3.1-8b-instruct:free": {"status": "working"},
+                    "nvidia/nemotron-3-ultra-550b-a55b:free": {"status": "working"},
+                }},
             })
         ids = [m["id"] for m in build_models_list(store)]
         self.assertIn("openrouter/meta/llama-3.1-8b-instruct:free", ids)
         self.assertEqual(ids.count(NEMOTRON), 1)
         self.assertEqual(ids.count("openrouter/meta/llama-3.1-8b-instruct:free"), 1)
+
+    def test_listed_but_failed_probe_is_not_advertised(self):
+        store = seeded_store()
+        add_key_row(store, provider="openrouter", deployment="or-1",
+                    model="nvidia/nemotron-3-ultra-550b-a55b:free", priority=1)
+        row = store.list_keys(active_only=True)[0]
+        store.update_key(row["id"], {
+            "discovered_models": ["meta/unavailable:free"],
+            "models_status": "verified",
+            "meta": {"model_probes": {"meta/unavailable:free": {"status": "failed"}}},
+        })
+        ids = [m["id"] for m in build_models_list(store)]
+        self.assertNotIn("openrouter/meta/unavailable:free", ids)
 
     def test_unverified_or_failed_models_do_not_appear(self):
         store = seeded_store()
