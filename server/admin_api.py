@@ -792,8 +792,8 @@ class AdminAPI:
             )
         if not isinstance(steps, list) or not steps or not all(isinstance(s, str) for s in steps):
             raise AdminError(400, "steps must be a non-empty list of 'provider/model' strings")
-        if strategy not in ("fallback", "round-robin", "smart", "fusion"):
-            raise AdminError(400, f"unknown strategy: {strategy!r}")
+        if strategy not in ("fallback", "round-robin"):
+            raise AdminError(400, f"unsupported strategy: {strategy!r}; use 'fallback' or 'round-robin'")
         return self.store.upsert_combo(
             {"name": name, "steps": steps, "strategy": strategy}
         )
