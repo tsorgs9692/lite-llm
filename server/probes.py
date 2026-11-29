@@ -19,6 +19,10 @@ FREE_PROVIDERS = frozenset({"openrouter", "nvidia_nim", "gemini"})
 def probe_model(provider: str, model: str, key: str, *, timeout: int = 12) -> dict:
     if provider not in FREE_PROVIDERS or (provider == "openrouter" and not model.endswith(":free")):
         return {"status": "skipped", "reason": "automatic probes are limited to free-tier models"}
+    if provider == "nvidia_nim" and timeout == 12:
+        # Hosted NVIDIA endpoints can cold-start; don't mark a healthy key
+        # unhealthy because the first model takes a few seconds longer.
+        timeout = 30
     started = time.monotonic()
     try:
         base, bare, auth = resolve_chat_endpoint(provider, model, {})

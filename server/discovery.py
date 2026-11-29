@@ -50,6 +50,16 @@ log = logging.getLogger("lite-llm.discovery")
 
 MAX_MODELS = 500
 
+# NVIDIA model listing can lag behind its public API Catalog.
+NVIDIA_FREE_CHAT_CANDIDATES = (
+    "nvidia/nemotron-3.5-lightning-30b-a3b",
+    "nvidia/nemotron-3.5-super-vl-120b-a12b",
+    "minimaxai/minimax-m3.1-flash",
+    "z-ai/glm-5-3-flash",
+    "mistralai/mistral-large-4-1t-a52b",
+)
+
+
 
 class DiscoveryError(Exception):
     """A models-list call failed. The message carries only the HTTP
@@ -59,6 +69,20 @@ class DiscoveryError(Exception):
 
 def _utcnow_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def _nvidia_catalog_fallback(reason: str) -> dict:
+    """Use free chat candidates if NVIDIA's model list is unavailable.
+
+    Entries are candidates only; the real response probe decides which
+    models are advertised to central-key clients.
+    """
+    return {
+        "status": "verified",
+        "models": list(NVIDIA_FREE_CHAT_CANDIDATES),
+        "verified_at": _utcnow_iso(),
+        "error": f"NVIDIA model list unavailable; using catalog candidates for response checks ({reason})"[:200],
+    }
 
 
 def _http_get(url: str, headers: dict, timeout: int) -> object:
@@ -153,6 +177,8 @@ def discover_models(
         models = _discover_models(provider, key, base_url=base_url, timeout=timeout, fetch=fetch)
     except DiscoveryError as exc:
         log.info("model discovery failed for %s: %s", provider, exc)
+        if provider == "nvidia_nim":
+            return _nvidia_catalog_fallback(str(exc))
         return {
             "status": "failed",
             "models": [],
@@ -163,6 +189,8 @@ def discover_models(
         # An injected fetch may raise the raw HTTPError instead of
         # going through _http_get's conversion — same treatment.
         log.info("model discovery failed for %s: HTTP %s", provider, exc.code)
+        if provider == "nvidia_nim":
+            return _nvidia_catalog_fallback(f"provider returned HTTP {exc.code}")
         return {
             "status": "failed",
             "models": [],
@@ -171,6 +199,8 @@ def discover_models(
         }
     except (urllib.error.URLError, TimeoutError) as exc:
         log.info("model discovery failed for %s: %s", provider, exc)
+        if provider == "nvidia_nim":
+            return _nvidia_catalog_fallback("could not reach model list endpoint")
         return {
             "status": "failed",
             "models": [],
@@ -179,6 +209,8 @@ def discover_models(
         }
     except Exception:  # noqa: BLE001 — discovery must never raise
         log.exception("model discovery failed unexpectedly for %s", provider)
+        if provider == "nvidia_nim":
+            return _nvidia_catalog_fallback("unexpected model list error")
         return {
             "status": "failed",
             "models": [],
@@ -217,7 +249,10 @@ def _discover_models(provider, key, *, base_url, timeout, fetch) -> list[str]:
     if kind == "openai_free_suffix":
         return _parse_openai(payload, free_only=True)
     if kind == "openai_all":
-        return _parse_openai(payload, free_only=False)
+        models = _parse_openai(payload, free_only=False)
+        if provider == "nvidia_nim":
+            models = sorted(set(models).union(NVIDIA_FREE_CHAT_CANDIDATES))
+        return models
     if kind == "gemini":
         return _parse_gemini(payload)
     raise DiscoveryError(f"unknown models kind: {kind}")

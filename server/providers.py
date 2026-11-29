@@ -101,7 +101,10 @@ PROVIDERS: dict[str, dict] = {
         "validate_url": "https://integrate.api.nvidia.com/v1/models",
         "validate_method": "GET",
         "timeout_ms": 15_000,
-        "default_model": "meta/llama-3.2-90b-vision-instruct",
+        # Current NVIDIA API Catalog free chat endpoint. The old
+        # meta/llama-3.2-90b-vision-instruct default is no longer a
+        # reliable first-run model for newly issued catalog keys.
+        "default_model": "nvidia/nemotron-3.5-lightning-30b-a3b",
         "daily_limit": None,  # 40 req/min, no published daily cap
         "reset_clock": None,
         "category": "freeTier",
@@ -189,6 +192,10 @@ def validate_key(
         return ValidationResult(False, f"unknown provider: {provider}")
 
     url = entry["validate_url"]
+    if provider == "nvidia_nim" and timeout == 15:
+        # NVIDIA hosted endpoints can cold-start more slowly than model listing.
+        timeout = 30
+
     if provider == "custom":
         if not base_url:
             return ValidationResult(False, "custom provider needs a base URL")
@@ -205,6 +212,8 @@ def validate_key(
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             payload = resp.read().decode("utf-8", "replace")
     except urllib.error.HTTPError as exc:
+        if provider == "nvidia_nim" and exc.code in (403, 404, 405, 501):
+            return _validate_nvidia_chat_key(key, timeout=timeout)
         if exc.code in (401, 403):
             return ValidationResult(False, f"provider rejected the key (HTTP {exc.code})")
         if exc.code == 402:
@@ -213,6 +222,8 @@ def validate_key(
             )
         return ValidationResult(False, f"provider returned HTTP {exc.code}")
     except (urllib.error.URLError, TimeoutError) as exc:
+        if provider == "nvidia_nim":
+            return _validate_nvidia_chat_key(key, timeout=timeout)
         return ValidationResult(False, f"could not reach provider: {exc}")
 
     daily_limit = entry.get("daily_limit")
@@ -238,6 +249,62 @@ def validate_key(
         except (json.JSONDecodeError, AttributeError):
             pass
     return ValidationResult(True, "key is valid", daily_limit=daily_limit)
+
+
+def _validate_nvidia_chat_key(key: str, *, timeout: int) -> ValidationResult:
+    """Validate NVIDIA API Catalog credentials on its documented chat API.
+
+    NVIDIA's quickstart uses Bearer auth and
+    ``POST /v1/chat/completions``. A real, small response also proves the
+    account can invoke the selected free chat endpoint, unlike a models-list
+    request which says nothing about inference access.
+    """
+    url = "https://integrate.api.nvidia.com/v1/chat/completions"
+    body = json.dumps({
+        "model": PROVIDERS["nvidia_nim"]["default_model"],
+        "messages": [{"role": "user", "content": "Reply with OK."}],
+        "max_tokens": 128,
+        "stream": False,
+    }).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=body,
+        headers={
+            "Authorization": f"Bearer {key}",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            payload = json.loads(resp.read().decode("utf-8", "replace"))
+    except urllib.error.HTTPError as exc:
+        if exc.code == 401:
+            return ValidationResult(False, "NVIDIA rejected the API key (HTTP 401)")
+        if exc.code == 403:
+            return ValidationResult(
+                False,
+                "NVIDIA denied chat access (HTTP 403); check Developer Program membership and model endpoint access",
+            )
+        if exc.code == 402:
+            return ValidationResult(False, "NVIDIA reports insufficient API credits (HTTP 402)")
+        if exc.code == 429:
+            return ValidationResult(False, "NVIDIA rate-limited key validation (HTTP 429); retry after its cooldown")
+        return ValidationResult(False, f"NVIDIA chat validation returned HTTP {exc.code}")
+    except (urllib.error.URLError, TimeoutError):
+        return ValidationResult(False, "could not reach NVIDIA chat endpoint")
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return ValidationResult(False, "NVIDIA returned an unreadable chat response")
+
+    choices = payload.get("choices") if isinstance(payload, dict) else None
+    first = choices[0] if isinstance(choices, list) and choices else None
+    message = first.get("message") if isinstance(first, dict) else None
+    content = message.get("content") if isinstance(message, dict) else None
+    if isinstance(content, str) and content.strip():
+        return ValidationResult(True, "NVIDIA key and free chat endpoint are working")
+    return ValidationResult(False, "NVIDIA accepted the key but the free chat endpoint returned no text")
+
 
 
 def resolve_chat_endpoint(
