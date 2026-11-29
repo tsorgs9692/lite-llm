@@ -63,6 +63,8 @@ class TestDiscoveryParsing(unittest.TestCase):
         payload = {"models": [
             {"name": "models/gemini-2.5-flash",
              "supportedGenerationMethods": ["generateContent"]},
+            {"name": "models/gemini-3.8-flash",
+             "supportedGenerationMethods": ["generateContent"]},
             {"name": "models/gemini-embedding-001",
              "supportedGenerationMethods": ["embedContent"]},
             {"name": "models/gemini-2.0-flash",
@@ -75,7 +77,7 @@ class TestDiscoveryParsing(unittest.TestCase):
             "gemini", SECRET, _fetch=_fake_fetch_factory(payload, capture=capture)
         )
         self.assertEqual(result["status"], "verified")
-        self.assertEqual(result["models"], ["gemini-2.0-flash", "gemini-2.5-flash"])
+        self.assertEqual(result["models"], ["gemini-2.5-flash", "gemini-3.8-flash"])
         # Gemini's key travels as ?key= — the URL (with the key)
         # is passed to the fetch only; it must never leak into the
         # result.

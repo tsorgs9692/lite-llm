@@ -490,7 +490,11 @@
   function modelDetailHtml(k) {
     var models = k.discovered_models || [];
     var probes = k.model_probes || {};
-    var visibleModels = Array.from(new Set(Object.keys(probes).concat(models)));
+    // Only show actual successful response probes. Free-but-untested
+    // candidates and failed models stay out of the usable-model list.
+    var visibleModels = Object.keys(probes).filter(function (m) {
+      return probes[m] && probes[m].status === "working";
+    });
     var rank = { working: 0, failed: 1, skipped: 2, untested: 3 };
     visibleModels.sort(function (a, b) {
       return (rank[(probes[a] || {}).status || "untested"] -
@@ -498,7 +502,7 @@
     });
     var status = k.models_status || "unverified";
     var working = Object.keys(probes).filter(function (m) { return probes[m].status === "working"; }).length;
-    var head = '<b>Model responses</b> <span class="muted">' + working + " confirmed working · " + models.length + ' listed</span><br>';
+    var head = '<b>Working free models</b> <span class="muted">' + working + " confirmed by real response check</span><br>";
     var body;
     if (status === "verified" && visibleModels.length) {
       var shown = visibleModels.slice(0, 60);
@@ -514,7 +518,7 @@
           esc(m) + " · " + esc(state) + "</span>";
       }).join(" ") + (visibleModels.length > 60 ? ' <span class="muted">+' + (visibleModels.length - 60) + " more</span>" : "");
     } else if (status === "verified") {
-      body = '<span class="muted">No free models found for this key.</span>';
+      body = '<span class="muted">No free model has passed a real response check yet.</span>';
     } else if (status === "failed") {
       body = '<span class="error">Verification failed: ' + esc(k.models_error || "unknown reason") + "</span>";
     } else {
@@ -526,6 +530,11 @@
       ' <button class="small" data-probe="' + esc(k.id) + '">Test next 3 responses</button></div>';
   }
 
+  function dailyUsageLabel(k) {
+    if (k.provider === "gemini") return "Google quota varies; 10/15 RPM guardrail";
+    return k.daily_limit ? (k.daily_used + "/" + k.daily_limit) : (k.daily_used + "/?");
+  }
+
   function renderOverview(overview) {
     var keys = overview.keys || [];
     $("ov-keys").textContent = keys.length;
@@ -533,7 +542,7 @@
     $("ov-provider").textContent = overview.active_provider ?? "–";
     $("ov-fallbacks").textContent = overview.fallback_events_today ?? "–";
     $("ov-keys-body").innerHTML = keys.map(function (k) {
-      var used = k.daily_limit ? (k.daily_used + "/" + k.daily_limit) : (k.daily_used + "/?");
+      var used = dailyUsageLabel(k);
       return "<tr><td class=\"mono\">" + testDot(k) + esc(k.litellm_deployment || k.id) + "</td>" +
         "<td>" + esc(k.provider) + "</td>" +
         "<td>…" + esc(k.key_last4 || "") + "</td>" +
@@ -568,7 +577,7 @@
         var hot = pct >= 90 ? " hot" : "";
         return '<div class="card"><b>' + esc(k.label) + '</b> <span class="muted">(' +
           esc(k.provider) + " · " + esc(k.litellm_deployment || "") + ")</span><br>" +
-          (k.daily_used || 0) + "/" + (k.daily_limit || "?") + " today" +
+          (k.provider === "gemini" ? "Google project/model quota" : (k.daily_used || 0) + "/" + (k.daily_limit || "?") + " today") +
           '<div class="bar' + hot + '"><div style="width:' + pct + '%"></div></div></div>';
       }).join("");
     }).join("") || '<p class="muted">No keys yet.</p>';
@@ -879,7 +888,7 @@
       return '<div class="card"><h3>' + esc(p.display_name || p.id) +
         ' <span class="badge ' + esc(p.category || "") + '">' + esc(p.category || "") + "</span></h3>" +
         "<p class=\"mono\">" + esc(p.default_model || "") + "</p>" +
-        "<p>Daily limit: <b>" + (p.daily_limit == null ? "none" : esc(p.daily_limit)) + "</b>" +
+        "<p>Daily limit: <b>" + (p.id === "gemini" ? "dynamic/project quota · 10 RPM Flash, 15 RPM Lite" : (p.daily_limit == null ? "none" : esc(p.daily_limit))) + "</b>" +
         (p.reset_clock ? " · resets " + esc(p.reset_clock) : "") + "<br>" +
         "Base URL: <span class=\"mono\">" + esc(p.base_url || "per-key") + "</span><br>" +
         "Status: " + (p.is_active ? "active" : "inactive") + "</p></div>";

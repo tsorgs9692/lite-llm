@@ -50,7 +50,8 @@ from .error_rules import (
     is_daily_cap_error,
 )
 from .locks import backoff_ms, format_retry_after, is_locked, lock_duration_ms, lock_until
-from .providers import PROVIDERS, resolve_chat_endpoint
+from .providers import GEMINI_MODEL_RPM_LIMITS, PROVIDERS, resolve_chat_endpoint
+from .rate_limits import GEMINI_RPM_GATE
 from .quota import is_exhausted, utc_today
 from .store import Store, StoreError, utc_today as store_utc_today
 from .upstream import ChatResponse, UpstreamClient, UpstreamError
@@ -255,6 +256,17 @@ class Router:
             )
         strategy = self._provider_strategy(provider)
         ordered = self._order_keys(provider, keys, strategy)
+        if provider == "gemini" and model in GEMINI_MODEL_RPM_LIMITS:
+            scope = getattr(self.store, "user_id", None) or "owner"
+            allowed, retry_after = GEMINI_RPM_GATE.acquire(
+                str(scope), model, GEMINI_MODEL_RPM_LIMITS[model]
+            )
+            if not allowed:
+                return _AttemptOutcome(
+                    kind="provider_exhausted",
+                    error_text=(f"Gemini {model} workspace guardrail reached; "
+                                f"retry after {retry_after}s"),
+                )
         last_outcome: _AttemptOutcome | None = None
         for key in ordered:
             outcome = self._attempt(provider, model, key, body, stream)
@@ -290,7 +302,15 @@ class Router:
         }
         healthy = []
         for key in self.store.list_keys(provider=provider, active_only=True):
+            if provider == "gemini" and model not in GEMINI_FREE_CHAT_MODELS:
+                continue
+            if provider == "openrouter" and not model.endswith(":free"):
+                continue
             key_model = key.get("model")
+            if provider in ("gemini", "openrouter"):
+                probes = (key.get("meta") or {}).get("model_probes") or {}
+                if (probes.get(model) or {}).get("status") != "working":
+                    continue
             if key_model and key_model != model:
                 # Discovered extras are requestable only after a real chat
                 # probe returned non-empty text on this exact key/model.

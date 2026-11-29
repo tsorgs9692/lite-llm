@@ -436,3 +436,8 @@ Full research report (limits, hosting, ToS quotes, provider numbers):
 `research_notes/openrouter-key-gateway-free-20261128-1033/report.md`.
 9Router reverse-engineering (fallback state machine, error table,
 cooldowns, usage bookkeeping): `.../9router-learnings.md`.
+
+
+## Gemini free model checks
+
+The Gemini models endpoint lists paid, preview, image, audio, and other generation models; the gateway only treats documented free chat models as candidates. The current default is `gemini-3.8-flash`. Google manages daily quotas by project and model, so the dashboard does not show a fixed Gemini per-key daily limit. The gateway applies conservative local RPM guardrails (10 RPM for standard Flash, 15 RPM for Flash-Lite); Google AI Studio's project/model rate-limit page remains authoritative, and Google can still return 429s.

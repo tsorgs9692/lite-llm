@@ -1,9 +1,10 @@
 """Per-key free-model auto-discovery.
 
 When the owner adds an upstream key in the dashboard, the gateway
-calls the provider's models endpoint WITH that key and finds which
-free models the key can actually use — then attaches them to the
-key row (``discovered_models`` + ``models_status`` + ``models_-
+calls the provider's models endpoint WITH that key and gathers
+eligible free-model candidates. The endpoint listing alone does not
+prove a model can answer; only a successful real chat probe marks it
+working. The candidates are attached to the key row (``discovered_models`` + ``models_status`` + ``models_-
 verified_at``, migration 004). Clicking a key in the panel, the
 Verify button, and the Test button all re-run the same check.
 
@@ -43,7 +44,7 @@ import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 
-from .providers import PROVIDERS
+from .providers import GEMINI_FREE_CHAT_MODELS, PROVIDERS
 
 log = logging.getLogger("lite-llm.discovery")
 
@@ -124,7 +125,11 @@ def _parse_gemini(payload: object) -> list[str]:
         methods = item.get("supportedGenerationMethods") or []
         if not isinstance(name, str) or "generateContent" not in methods:
             continue
-        models.append(name[7:] if name.startswith("models/") else name)
+        model_id = name[7:] if name.startswith("models/") else name
+        # ListModels includes models that are paid or use non-chat
+        # surfaces. Keep only the explicitly documented free chat set.
+        if model_id in GEMINI_FREE_CHAT_MODELS:
+            models.append(model_id)
     return sorted(set(models))
 
 

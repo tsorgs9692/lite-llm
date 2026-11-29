@@ -53,7 +53,7 @@ from . import crypto
 from .discovery import discover_models
 from .models import build_models_list
 from .probes import probe_model
-from .providers import PROVIDERS, validate_key
+from .providers import GEMINI_FREE_CHAT_MODELS, GEMINI_MODEL_RPM_LIMITS, PROVIDERS, validate_key
 from .quota import utc_today
 from .store import Store, StoreError
 from .supabase_client import SupabaseClient
@@ -196,9 +196,15 @@ class AdminAPI:
         previous = dict(meta.get("model_probes") or {})
         if provider not in ("openrouter", "nvidia_nim", "gemini"):
             return {"tested": [], "remaining": 0, "reason": "paid/custom provider requires manual use"}
-        candidates = list(dict.fromkeys(([row.get("model")] if row.get("model") else []) + models))
+        preferred = PROVIDERS.get(provider, {}).get("default_model")
+        candidates = list(dict.fromkeys(([preferred] if preferred else []) +
+                                         ([row.get("model")] if row.get("model") else []) + models))
         if provider == "openrouter":
             candidates = [m for m in candidates if m.endswith(":free")]
+        elif provider == "gemini":
+            candidates = [m for m in candidates if m in GEMINI_FREE_CHAT_MODELS]
+            previous = {m: result for m, result in previous.items()
+                        if m in GEMINI_FREE_CHAT_MODELS}
         # Refresh stale successes first; then try untested and failed models.
         now = datetime.now(UTC)
         stale = []
@@ -671,15 +677,29 @@ class AdminAPI:
     def _key_view(self, row: dict, daily_used: int | None = None) -> dict:
         if daily_used is None:
             daily_used = self.store.daily_used(str(row["id"]), utc_today())
+        provider = row.get("provider")
+        discovered_models = row.get("discovered_models") or []
+        model_probes = (row.get("meta") or {}).get("model_probes") or {}
+        if provider == "gemini":
+            discovered_models = [m for m in discovered_models if m in GEMINI_FREE_CHAT_MODELS]
+            model_probes = {m: value for m, value in model_probes.items()
+                            if m in GEMINI_FREE_CHAT_MODELS}
+        elif provider == "openrouter":
+            discovered_models = [m for m in discovered_models
+                                 if isinstance(m, str) and m.endswith(":free")]
+            model_probes = {m: value for m, value in model_probes.items()
+                            if isinstance(m, str) and m.endswith(":free")}
         return {
             "id": row.get("id"),
-            "provider": row.get("provider"),
+            "provider": provider,
             "label": row.get("label"),
             "key_last4": row.get("key_last4"),
             "status": row.get("status"),
             "is_active": bool(row.get("is_active")),
             "daily_used": daily_used,
-            "daily_limit": row.get("daily_limit"),
+            "daily_limit": None if provider == "gemini" else row.get("daily_limit"),
+            "quota_note": (f"Google quota varies by project/model; gateway guardrail {GEMINI_MODEL_RPM_LIMITS.get(row.get('model'), 10)} RPM."
+                           if provider == "gemini" else None),
             "last_error": row.get("last_error"),
             "model": row.get("model"),
             "litellm_deployment": row.get("litellm_deployment"),
@@ -691,11 +711,11 @@ class AdminAPI:
             "last_tested_at": row.get("last_tested_at"),
             # Free-model discovery (migration 004; None/[] when the
             # migration has not run or the key was never verified).
-            "discovered_models": row.get("discovered_models") or [],
+            "discovered_models": discovered_models,
             "models_status": row.get("models_status", "unverified"),
             "models_verified_at": row.get("models_verified_at"),
             "models_error": row.get("models_error"),
-            "model_probes": (row.get("meta") or {}).get("model_probes") or {},
+            "model_probes": model_probes,
         }
 
     def add_key(self, data: dict) -> dict:
@@ -738,15 +758,24 @@ class AdminAPI:
         view["render_sync"] = self._sync_add_best_effort(provider, key)
         view["discovery"] = self._discover_and_store(row["id"], provider, key)
         view["probe"] = self._probe_and_store(
-            row["id"], provider, key, view["discovery"].get("models") or [], batch=1
+            row["id"], provider, key, view["discovery"].get("models") or [],
+            batch=(len(GEMINI_FREE_CHAT_MODELS) if provider == "gemini" else
+                   (3 if provider == "openrouter" else 1))
         )
         tested = view["probe"].get("tested") or []
-        if provider in ("openrouter", "nvidia_nim", "gemini") and (
-            not tested or tested[0].get("status") != "working"
-        ):
-            # A valid API key and a listed model do not prove chat works.
-            # Keep a newly added key out of rotation until the owner
-            # explicitly enables it after reviewing the failed probe.
+        # Gemini's small free allowlist is fully probed; OpenRouter tests
+        # the default plus two candidates. Activate only after at least one
+        # real response succeeds, and reveal only successful probes.
+        working = [item for item in tested if item.get("status") == "working"]
+        no_working_model = (
+            (not working) if provider == "gemini" else
+            (not tested or tested[0].get("status") != "working")
+        )
+        # OpenRouter scans only three candidates during add. Keep its key
+        # available for later batches, while the router refuses every
+        # model without a successful probe. Gemini's bounded free list is
+        # fully checked now, so disable that key if none passed.
+        if provider in ("gemini", "nvidia_nim") and no_working_model:
             self.store.update_key(row["id"], {"is_active": False, "status": "disabled"})
             view["is_active"] = False
             view["status"] = "disabled"
