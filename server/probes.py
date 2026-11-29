@@ -2,9 +2,7 @@
 
 Only free-tier providers are eligible; paid/custom providers are never probed
 automatically. A probe sends a short prompt, caps output at 128 tokens, and
-stores status/latency only, never prompt or response content. The larger cap is
-needed for reasoning models that can return HTTP 200 but spend a tiny token
-budget on reasoning without producing visible answer text.
+stores status/latency only, never prompt or response content.
 """
 from __future__ import annotations
 
@@ -19,12 +17,19 @@ FREE_PROVIDERS = frozenset({"openrouter", "nvidia_nim", "gemini"})
 def probe_model(provider: str, model: str, key: str, *, timeout: int = 12) -> dict:
     if provider not in FREE_PROVIDERS or (provider == "openrouter" and not model.endswith(":free")):
         return {"status": "skipped", "reason": "automatic probes are limited to free-tier models"}
+    if provider == "nvidia_nim" and timeout == 12:
+        # Hosted NVIDIA endpoints can cold-start; don't mark a good key
+        # unhealthy just because its first model takes a few seconds longer.
+        timeout = 30
     started = time.monotonic()
     try:
         base, bare, auth = resolve_chat_endpoint(provider, model, {})
         response = UpstreamClient(timeout=timeout).chat_completions(
             deployment="model-probe", provider=provider, model=bare,
             api_key=key, api_base=base, auth_header=auth,
+            # Reasoning-capable NIM models may spend a tiny token budget on
+            # hidden reasoning and return empty visible content. 128 is still
+            # a small probe, but leaves enough room for a usable short reply.
             payload={"messages": [{"role": "user", "content": "Reply with OK."}], "max_tokens": 128},
         )
         data = response.json()
