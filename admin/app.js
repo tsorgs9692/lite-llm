@@ -716,7 +716,8 @@
           '<button class="small" data-toggle="' + esc(k.id) + '" data-active="' + (k.is_active ? "1" : "0") + '">' +
           (k.is_active ? "Disable" : "Enable") + "</button> " +
           '<button class="small" data-rotate="' + esc(k.id) + '">Rotate</button> ' +
-          (renderSyncEnabled && !guestMode && k.provider !== "custom" ?
+          (renderSyncEnabled && !guestMode && k.provider !== "custom" && k.is_active &&
+            (!k.model_scan || ["ready", "partial"].indexOf(k.model_scan.status) !== -1) ?
             '<button class="small" data-render-sync="' + esc(k.id) + '">Sync to Render</button> ' : "") +
           '<button class="small danger" data-delete="' + esc(k.id) + '">Delete</button></td></tr>');
         if (expandedKeys[k.id]) {
@@ -824,19 +825,26 @@
         });
         if (!rotAdd || !rotAdd.id) throw new Error("The new key was not saved.");
         expandedKeys[rotAdd.id] = true;
-        banner("New key saved. Checking real model responses; the old key stays active until this passes.", "info");
+        var needsLiveProbe = ["openrouter", "nvidia_nim", "gemini"].indexOf(provider) !== -1;
+        banner(needsLiveProbe ?
+          "New key saved. Checking real model responses; the old key stays active until this passes." :
+          "New key saved. Validating the provider; the old key stays active until validation passes.", "info");
         var rotScan = await waitForModelScan(rotAdd.id, 120000);
         if (!rotScan || ["ready", "partial"].indexOf(rotScan.status) === -1) {
           await loadAll();
           banner(rotScan && rotScan.status === "checking" ?
             "The new key is still being checked. The old key was kept; review the new key under Models." :
-            "The new key did not pass a live model check. The old key was kept in rotation.", "error");
+            (needsLiveProbe ?
+              "No tested free model responded. The old key was kept in rotation." :
+              "Provider validation failed. The old key was kept in rotation."), "error");
           return;
         }
         var rotDel = await api("/api/admin/keys/" + encodeURIComponent(id), { method: "DELETE" });
         var rotDelSync = renderSyncBanner(rotDel && rotDel.render_sync);
         await loadAll();
-        var rotMsg = "Key rotated after the replacement returned a real response.";
+        var rotMsg = needsLiveProbe ?
+          "Key rotated after the replacement returned a real response." :
+          "Key rotated after the replacement passed provider validation.";
         if (rotScan.status === "partial") rotMsg += " Some listed candidates remain untested; only confirmed working models are exposed.";
         if (rotDelSync[1] === "error") rotMsg += " " + rotDelSync[0];
         banner(rotMsg, rotDelSync[1] === "error" ? "error" : "info");
@@ -877,10 +885,10 @@
         banner((scan.message || "Some models passed the live check.") +
           " Untested candidates stay hidden from client model lists.", "info");
       } else if (scan && scan.status === "failed") {
-        banner((scan.message || "No model passed the live response check.") +
+        banner((scan.message || "Provider/model verification failed.") +
           " The key remains disabled; the previous working pool is untouched.", "error");
       } else {
-        banner("Model check is still running. The key stays out of rotation until at least one real response passes.", "info");
+        banner("Key check is still running. It stays out of rotation until the provider/model check completes.", "info");
       }
     }).catch(function (err) {
       banner("The key is saved; model check will resume when the dashboard reconnects. " + err.message, "info");
@@ -913,7 +921,10 @@
       await loadAll();
       location.hash = "#/keys";
       if (added && added.model_scan && added.model_scan.status === "checking") {
-        banner("Key saved securely. Testing the provider and free models in the background; it joins rotation only after a model returns a real response.", "info");
+        var addedNeedsLiveProbe = ["openrouter", "nvidia_nim", "gemini"].indexOf(added.provider) !== -1;
+        banner(addedNeedsLiveProbe ?
+          "Key saved securely. Testing the provider and free models in the background; it joins rotation only after a model returns a real response." :
+          "Key saved securely. Provider validation is running in the background; it joins rotation only after validation passes.", "info");
         watchModelScan(added.id);
       } else {
         var sync = renderSyncBanner(added && added.render_sync);

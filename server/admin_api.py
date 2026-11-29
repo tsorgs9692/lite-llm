@@ -953,6 +953,11 @@ class AdminAPI:
 
     def sync_key_to_render(self, key_id: str) -> dict:
         row = self._get_key_or_404(key_id)
+        scan = (row.get("meta") or {}).get("model_scan") or {}
+        if scan.get("status") == "checking":
+            raise AdminError(409, "Wait for provider and model checks before syncing this key to Render.")
+        if not row.get("is_active"):
+            raise AdminError(409, "Only an enabled key can be synced to Render.")
         try:
             plaintext = crypto.decrypt_key(row["encrypted_key"], self.encryption_key)
         except crypto.DecryptError as exc:
