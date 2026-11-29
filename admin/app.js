@@ -314,7 +314,7 @@
     loadAll(); // auto-fetch immediately after login
     if (pollTimer) clearInterval(pollTimer);
     if (countdownTimer) clearInterval(countdownTimer);
-    pollTimer = setInterval(loadAll, 10000); // auto-refresh every 10 s
+    pollTimer = setInterval(loadAll, 30000); // refresh every 30 s; focus/return refreshes immediately
     countdownTimer = setInterval(updateResetCountdown, 1000);
     updateResetCountdown();
   }
@@ -438,6 +438,19 @@
       loadingAll = false;
     }
   }
+
+  // Keep the overview fresh when the owner returns to the tab, without
+  // polling the free gateway every few seconds in the background.
+  var lastReturnRefreshAt = 0;
+  function refreshOnReturn() {
+    if (!token || document.hidden || Date.now() - lastReturnRefreshAt < 3000) return;
+    lastReturnRefreshAt = Date.now();
+    loadAll();
+  }
+  document.addEventListener("visibilitychange", function () {
+    if (!document.hidden) refreshOnReturn();
+  });
+  window.addEventListener("focus", refreshOnReturn);
 
   // --- Render env-var mirror status (server/render_sync.py) ---
   // The panel's Keys section carries a persistent note: on when the
