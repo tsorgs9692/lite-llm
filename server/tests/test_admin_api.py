@@ -204,6 +204,16 @@ class TestAdminKeys(unittest.TestCase):
 
 
 class TestAdminCombosSettings(unittest.TestCase):
+    def test_deferred_combo_strategy_cannot_be_saved(self):
+        api, store = _api()
+        for strategy in ("smart", "fusion"):
+            status, body = _call(api, "POST", "/api/admin/combos", headers=AUTH, body={
+                "name": "broken", "steps": ["openrouter/m"], "strategy": strategy,
+            })
+            self.assertEqual(status, 400)
+            self.assertIn("unsupported strategy", str(body))
+            self.assertIsNone(store.get_combo("broken"))
+
     def test_combo_name_must_not_contain_slash(self):
         api, _ = _api()
         status, _ = _call(api, "POST", "/api/admin/combos", headers=AUTH, body={
