@@ -304,8 +304,10 @@ class Router:
         for key in self.store.list_keys(provider=provider, active_only=True):
             if provider == "gemini" and model not in GEMINI_FREE_CHAT_MODELS:
                 continue
+            if provider == "openrouter" and not model.endswith(":free"):
+                continue
             key_model = key.get("model")
-            if provider == "gemini" and key_model == model:
+            if provider in ("gemini", "openrouter") and key_model == model:
                 probes = (key.get("meta") or {}).get("model_probes") or {}
                 if (probes.get(model) or {}).get("status") != "working":
                     continue
