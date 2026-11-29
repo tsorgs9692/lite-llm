@@ -502,7 +502,7 @@
     });
     var status = k.models_status || "unverified";
     var working = Object.keys(probes).filter(function (m) { return probes[m].status === "working"; }).length;
-    var head = '<b>Model responses</b> <span class="muted">' + working + " confirmed working · " + models.length + ' eligible free models</span><br>';
+    var head = '<b>Working free models</b> <span class="muted">' + working + " confirmed by real response check</span><br>";
     var body;
     if (status === "verified" && visibleModels.length) {
       var shown = visibleModels.slice(0, 60);
