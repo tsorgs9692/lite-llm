@@ -684,6 +684,11 @@ class AdminAPI:
             discovered_models = [m for m in discovered_models if m in GEMINI_FREE_CHAT_MODELS]
             model_probes = {m: value for m, value in model_probes.items()
                             if m in GEMINI_FREE_CHAT_MODELS}
+        elif provider == "openrouter":
+            discovered_models = [m for m in discovered_models
+                                 if isinstance(m, str) and m.endswith(":free")]
+            model_probes = {m: value for m, value in model_probes.items()
+                            if isinstance(m, str) and m.endswith(":free")}
         return {
             "id": row.get("id"),
             "provider": provider,
