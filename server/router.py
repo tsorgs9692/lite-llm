@@ -307,7 +307,7 @@ class Router:
             if provider == "openrouter" and not model.endswith(":free"):
                 continue
             key_model = key.get("model")
-            if provider in ("gemini", "openrouter") and key_model == model:
+            if provider in ("gemini", "openrouter"):
                 probes = (key.get("meta") or {}).get("model_probes") or {}
                 if (probes.get(model) or {}).get("status") != "working":
                     continue
