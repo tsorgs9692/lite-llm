@@ -124,7 +124,9 @@ the panel uses Supabase Auth for the owner and owner-issued guest logins.
    (OpenRouter: `GET /api/v1/key`; NVIDIA: `GET /v1/models`;
    Gemini: quota check; Grok: `GET /v1/models` — also reveals
    whether credits exist). Invalid key → rejected, nothing stored.
-3. The key joins rotation immediately — no restart, no redeploy.
+3. The key gets one small real response probe. If it responds, it joins
+   rotation immediately; otherwise it stays disabled for review. No restart
+   or redeploy is needed.
    One provider can have several keys: add each one with its own
    label (the panel groups the list by provider). Keys are tried in
    priority order within a provider. Note the honest limit: a second
