@@ -36,6 +36,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 
 from .providers import GEMINI_FREE_CHAT_MODELS
+from .discovery import NVIDIA_FREE_CHAT_CANDIDATES
 
 _PROBE_MAX_AGE_SECONDS = 24 * 60 * 60
 
@@ -90,11 +91,20 @@ def build_models_list(store) -> list[dict]:
         def working(k):
             probe = ((k.get("meta") or {}).get("model_probes") or {}).get(model, {})
             return _probe_is_current(probe)
+        def nvidia_candidate_listed(k):
+            return (
+                provider == "nvidia_nim"
+                and model in NVIDIA_FREE_CHAT_CANDIDATES
+                and (k.get("models_status") or "") == "verified"
+                and model in (k.get("discovered_models") or [])
+            )
         return any(k.get("provider") == provider and (
             (k.get("model") == model and
-             (provider not in ("gemini", "openrouter", "nvidia_nim") or working(k))) or
+             (provider not in ("gemini", "openrouter", "nvidia_nim")
+              or working(k) or nvidia_candidate_listed(k))) or
             ((k.get("models_status") or "") == "verified" and
-             model in (k.get("discovered_models") or []) and working(k))
+             model in (k.get("discovered_models") or []) and
+             (working(k) or nvidia_candidate_listed(k)))
         ) for k in keys)
 
     # 1. The chain, then its usable steps in fallback order.
@@ -119,9 +129,16 @@ def build_models_list(store) -> list[dict]:
         provider = str(key.get("provider") or "")
         model = key.get("model")
         default_probe = ((key.get("meta") or {}).get("model_probes") or {}).get(model, {})
+        nvidia_default_candidate_listed = (
+            provider == "nvidia_nim" and
+            model in NVIDIA_FREE_CHAT_CANDIDATES and
+            (key.get("models_status") or "") == "verified" and
+            model in (key.get("discovered_models") or [])
+        )
         default_probe_works = (
             provider not in ("openrouter", "nvidia_nim", "gemini") or
-            _probe_is_current(default_probe)
+            _probe_is_current(default_probe) or
+            nvidia_default_candidate_listed
         )
         openrouter_default_free = (
             provider != "openrouter" or
@@ -139,7 +156,9 @@ def build_models_list(store) -> list[dict]:
                 if (isinstance(discovered, str) and discovered and
                         (provider != "gemini" or discovered in GEMINI_FREE_CHAT_MODELS) and
                         (provider != "openrouter" or discovered.endswith(":free")) and
-                        _probe_is_current(probes.get(discovered) or {})):
+                        (_probe_is_current(probes.get(discovered) or {}) or
+                         (provider == "nvidia_nim" and
+                          discovered in NVIDIA_FREE_CHAT_CANDIDATES))):
                     add(f"{provider}/{discovered}")
 
     # 3. Any other combo, sorted — only when at least one of its
