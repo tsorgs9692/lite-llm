@@ -7,8 +7,11 @@ These rules govern future changes to the admin panel and gateway.
    decorative cards and filler copy.
 2. Distinguish a provider's **listed** model from one that has produced a real,
    non-empty chat response on a specific key. Show working, failed and untested
-   separately. Advertise discovered extra models to clients only after a
-   successful real response probe. A probe must never store prompt/response text.
+   separately. Keep Gemini and OpenRouter discovered extras response-probe gated.
+   When the owner asks to test NVIDIA NIM candidates from a client, expose only
+   the curated, freshly discovered free-chat candidates as selectable but
+   unverified IDs; never label them working until a real non-empty response
+   succeeds. A probe must never store prompt/response text.
 3. Probe at most one free-tier model automatically when a key is added. Further
    probes run in small user-triggered batches. Never automatically probe paid or
    custom providers. State clearly that probes use the provider's quota.
@@ -56,8 +59,10 @@ Before telling a user that a provider model will appear in a client picker:
 - Confirm that the user's own workspace has an active upstream provider key.
   A central key authenticates the client to this gateway; it is not an NVIDIA,
   OpenRouter or Gemini provider key.
-- Run key validation and model discovery, then require a successful non-empty
-  response probe for each discovered model before listing it to clients.
+- Run key validation and model discovery. Require a successful non-empty
+  response probe before calling a model working. For NVIDIA NIM, owner-requested
+  candidates may appear as selectable unverified IDs after discovery so the
+  owner can test them from a client.
 - Confirm that the admin Central Key model list and the authenticated
   `GET /v1/models` response include the exact requestable ID. NVIDIA NIM IDs
   use the `nvidia_nim/<upstream-model-id>` prefix; OpenRouter-hosted NVIDIA
