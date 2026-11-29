@@ -753,11 +753,17 @@ class AdminAPI:
         view["render_sync"] = self._sync_add_best_effort(provider, key)
         view["discovery"] = self._discover_and_store(row["id"], provider, key)
         view["probe"] = self._probe_and_store(
-            row["id"], provider, key, view["discovery"].get("models") or [], batch=1
+            row["id"], provider, key, view["discovery"].get("models") or [],
+            batch=(len(GEMINI_FREE_CHAT_MODELS) if provider == "gemini" else 1)
         )
         tested = view["probe"].get("tested") or []
+        # Gemini has a small free chat allowlist, so probe every eligible
+        # candidate once at add time and activate only if at least one
+        # real response succeeds. Other providers keep the one-model check.
+        working = [item for item in tested if item.get("status") == "working"]
         if provider in ("openrouter", "nvidia_nim", "gemini") and (
-            not tested or tested[0].get("status") != "working"
+            not working if provider == "gemini" else
+            (not tested or tested[0].get("status") != "working")
         ):
             # A valid API key and a listed model do not prove chat works.
             # Keep a newly added key out of rotation until the owner
