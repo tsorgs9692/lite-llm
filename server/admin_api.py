@@ -754,15 +754,16 @@ class AdminAPI:
         view["discovery"] = self._discover_and_store(row["id"], provider, key)
         view["probe"] = self._probe_and_store(
             row["id"], provider, key, view["discovery"].get("models") or [],
-            batch=(len(GEMINI_FREE_CHAT_MODELS) if provider == "gemini" else 1)
+            batch=(len(GEMINI_FREE_CHAT_MODELS) if provider == "gemini" else
+                   (3 if provider == "openrouter" else 1))
         )
         tested = view["probe"].get("tested") or []
-        # Gemini has a small free chat allowlist, so probe every eligible
-        # candidate once at add time and activate only if at least one
-        # real response succeeds. Other providers keep the one-model check.
+        # Gemini's small free allowlist is fully probed; OpenRouter tests
+        # the default plus two candidates. Activate only after at least one
+        # real response succeeds, and reveal only successful probes.
         working = [item for item in tested if item.get("status") == "working"]
         if provider in ("openrouter", "nvidia_nim", "gemini") and (
-            not working if provider == "gemini" else
+            (not working) if provider in ("gemini", "openrouter") else
             (not tested or tested[0].get("status") != "working")
         ):
             # A valid API key and a listed model do not prove chat works.
