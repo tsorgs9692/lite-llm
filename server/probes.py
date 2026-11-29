@@ -32,11 +32,14 @@ def probe_model(provider: str, model: str, key: str, *, timeout: int = 12) -> di
         # Some reasoning models return an empty content but non-empty reasoning.
         # They have not delivered usable chat text for this check.
         working = response.status == 200 and isinstance(content, str) and bool(content.strip())
-        return {
+        result = {
             "status": "working" if working else "failed",
             "http_status": response.status,
             "latency_ms": round((time.monotonic() - started) * 1000),
         }
+        if not working and response.status == 200:
+            result["reason"] = "empty chat response"
+        return result
     except (UpstreamError, ValueError, OSError):
         return {"status": "failed", "reason": "provider could not complete the probe",
                 "latency_ms": round((time.monotonic() - started) * 1000)}

@@ -21,6 +21,7 @@ class TestModelProbe(unittest.TestCase):
             client.return_value.chat_completions.return_value = response
             result = probe_model("openrouter", "vendor/empty:free", "secret")
         self.assertEqual(result["status"], "failed")
+        self.assertEqual(result["reason"], "empty chat response")
 
     def test_paid_and_nonfree_openrouter_are_never_called(self):
         with mock.patch("server.probes.UpstreamClient") as client:
