@@ -219,19 +219,15 @@
     <!-- Login (only view until authenticated) -->
     <section id="view-login">
       <h1>lite-llm — admin</h1>
-      <p class="muted">One admin only. Sign in with the Supabase Auth
-      account registered in the <code>admins</code> table. Public signup
-      is off — there is no registration link on purpose.</p>
+      <p class="muted">Sign in to manage your gateway, keys and routing.</p>
       <form id="login-form" class="stack">
         <label>Email<br><input type="email" id="login-email" required autocomplete="username"></label>
         <label>Password<br><input type="password" id="login-password" required autocomplete="current-password"></label>
         <button type="submit" class="primary">Sign in</button>
         <p id="login-error"></p>
       </form>
-      <p class="muted">The gateway's upstream keys never appear in this
-      page — only their last 4 characters and usage counters. If
-      sign-in says “no admin configured yet”, the admin user still
-      needs registering in Supabase (README §1 step 5).</p>
+      <p class="muted">Only authorized administrators can access this panel.
+      Need access? Ask the gateway owner.</p>
     </section>
 
     <!-- Dashboard views (hidden until login) -->
@@ -254,9 +250,10 @@
         <button id="ov-all-keys-btn">View all keys</button></p>
         <h2>Quota today — per key</h2>
         <div id="quota-list"><p class="muted">Loading…</p></div>
-        <p class="muted">Counters are ours, counted from <code>usage_ledger</code> — no
-        provider exposes a reset countdown. Each account's 50/day is its own;
-        per-key counters are never summed into one pool.</p>
+        <p class="muted">These counters track requests through this gateway.
+        Provider limits may be shared across keys on the same account, and
+        requests made outside this gateway are not included. Reset time is
+        an estimate based on UTC midnight.</p>
         <h2>Latest requests</h2>
         <div class="table-wrap"><table>
           <thead><tr><th>When (UTC)</th><th>Provider / model</th><th class="num">Tokens in</th><th class="num">Tokens out</th><th>Status</th></tr></thead>
@@ -270,16 +267,12 @@
           <thead><tr><th>Deployment</th><th>Provider</th><th>Label</th><th>Key</th><th>Status</th><th>Used today</th><th>Model</th><th>Actions</th></tr></thead>
           <tbody id="keys-body"><tr><td colspan="8" class="muted">Loading…</td></tr></tbody>
         </table></div>
-        <p class="muted">Fill-first drain is normal: key 1 is used until it locks,
-        then key 2. “Key 1 exhausted → key 2 active” is expected, not an error.
-        One provider can have several keys — each key is its own row here
-        (label them so you can tell them apart, e.g. “Gemini 2 — friend”).
-        Keys are tried in priority order within a provider; a second key on
-        the same account does <b>not</b> add to that account's daily cap
-        (OpenRouter 50/day and Gemini ~20/day are per account, not per key).
-        The dot before a key's label is its last test result: green = passed,
-        red = failed (hover for the reason), grey = never tested. Click
-        <b>Models</b> on a row to see the free models verified for that key.</p>
+        <p class="muted">Keys are tried in priority order. A failed or exhausted
+        key can give way to the next one. Name keys by account to make shared
+        provider limits easier to spot; adding another key to the same account
+        may not increase its quota. The status dot shows the last test: green
+        passed, red failed, grey untested. Open <b>Models</b> to inspect verified
+        free models for each key.</p>
 
         <h2>Central API keys</h2>
         <p class="muted">These are the keys your clients use
