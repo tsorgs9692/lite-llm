@@ -33,7 +33,31 @@ a successful probe. Disabled keys contribute nothing.
 """
 from __future__ import annotations
 
+from datetime import datetime, timezone
+
 from .providers import GEMINI_FREE_CHAT_MODELS
+
+_PROBE_MAX_AGE_SECONDS = 24 * 60 * 60
+
+
+def _probe_is_current(probe: dict) -> bool:
+    """Only advertise models with a recent real response. Older probe
+    records become unavailable until the next bounded health check."""
+    if not isinstance(probe, dict) or probe.get("status") != "working":
+        return False
+    checked_at = probe.get("checked_at")
+    if not checked_at:
+        # Preserve older successful records written before timestamps
+        # were persisted; all new checks include checked_at.
+        return True
+    try:
+        checked = datetime.fromisoformat(str(checked_at).replace("Z", "+00:00"))
+        if checked.tzinfo is None:
+            checked = checked.replace(tzinfo=timezone.utc)
+        age = (datetime.now(timezone.utc) - checked).total_seconds()
+        return 0 <= age <= _PROBE_MAX_AGE_SECONDS
+    except (TypeError, ValueError):
+        return False
 
 
 def build_models_list(store) -> list[dict]:
@@ -64,10 +88,11 @@ def build_models_list(store) -> list[dict]:
         if provider == "openrouter" and not model.endswith(":free"):
             return False
         def working(k):
-            return ((k.get("meta") or {}).get("model_probes") or {}).get(model, {}).get("status") == "working"
+            probe = ((k.get("meta") or {}).get("model_probes") or {}).get(model, {})
+            return _probe_is_current(probe)
         return any(k.get("provider") == provider and (
             (k.get("model") == model and
-             (provider not in ("gemini", "openrouter") or working(k))) or
+             (provider not in ("gemini", "openrouter", "nvidia_nim") or working(k))) or
             ((k.get("models_status") or "") == "verified" and
              model in (k.get("discovered_models") or []) and working(k))
         ) for k in keys)
@@ -94,16 +119,19 @@ def build_models_list(store) -> list[dict]:
         provider = str(key.get("provider") or "")
         model = key.get("model")
         default_probe = ((key.get("meta") or {}).get("model_probes") or {}).get(model, {})
-        openrouter_default_works = (
+        default_probe_works = (
+            provider not in ("openrouter", "nvidia_nim", "gemini") or
+            _probe_is_current(default_probe)
+        )
+        openrouter_default_free = (
             provider != "openrouter" or
-            (isinstance(model, str) and model.endswith(":free") and
-             default_probe.get("status") == "working")
+            (isinstance(model, str) and model.endswith(":free"))
         )
-        gemini_default_works = (
-            provider != "gemini" or
-            (model in GEMINI_FREE_CHAT_MODELS and default_probe.get("status") == "working")
+        gemini_default_free = (
+            provider != "gemini" or model in GEMINI_FREE_CHAT_MODELS
         )
-        if provider and model and openrouter_default_works and gemini_default_works:
+        if (provider and model and default_probe_works and openrouter_default_free
+                and gemini_default_free):
             add(f"{provider}/{model}")
         if (key.get("models_status") or "") == "verified":
             probes = (key.get("meta") or {}).get("model_probes") or {}
@@ -111,7 +139,7 @@ def build_models_list(store) -> list[dict]:
                 if (isinstance(discovered, str) and discovered and
                         (provider != "gemini" or discovered in GEMINI_FREE_CHAT_MODELS) and
                         (provider != "openrouter" or discovered.endswith(":free")) and
-                        (probes.get(discovered) or {}).get("status") == "working"):
+                        _probe_is_current(probes.get(discovered) or {})):
                     add(f"{provider}/{discovered}")
 
     # 3. Any other combo, sorted — only when at least one of its

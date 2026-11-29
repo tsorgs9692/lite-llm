@@ -257,6 +257,12 @@ class RenderSync:
                         "Render or delete an old key first."
                     ),
                 }
+            if reason == "reused":
+                return {
+                    "status": "ok",
+                    "env_var": name,
+                    "message": f"Key is already mirrored in {name}; Render was not updated.",
+                }
             merged = [dict(v) for v in current]
             for entry in merged:
                 if entry["key"] == name:
