@@ -224,7 +224,8 @@
     document.documentElement.setAttribute("data-theme", savedTheme);
   }
   $("theme-btn").addEventListener("click", function () {
-    var cur = document.documentElement.getAttribute("data-theme");
+    var cur = document.documentElement.getAttribute("data-theme") ||
+      (window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
     var next = cur === "dark" ? "light" : "dark";
     document.documentElement.setAttribute("data-theme", next);
     try { localStorage.setItem("lite-llm-theme", next); } catch (err) { /* ignore */ }
