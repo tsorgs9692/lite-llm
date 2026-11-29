@@ -41,3 +41,5 @@ These rules govern future changes to the admin panel and gateway.
 
 9. Treat provider model listings as candidates, not free-tier catalogs. For Gemini, expose only documented free chat models and require a real successful response before central-key availability. Show project/model-managed quotas as dynamic; do not present a fixed per-key daily cap.
 10. Gemini model discovery is not a free-tier catalog. Keep only documented free chat IDs, use a current free default, show Google's project/model-managed daily quota as dynamic, and apply conservative per-model RPM guardrails shared across each workspace's Gemini keys. Google remains authoritative and can return 429; respect cooldown and fallback.
+
+11. For OpenRouter, a `:free` suffix or models-endpoint listing is not proof that a model works. Only expose free model IDs after a real non-empty response probe succeeds, and block unverified/failed IDs at the router even if a client guesses the name. Probe a small batch on key add; let the owner request the next batch to avoid spending quota on hundreds of candidates.
