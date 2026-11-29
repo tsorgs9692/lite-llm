@@ -251,7 +251,11 @@ def _discover_models(provider, key, *, base_url, timeout, fetch) -> list[str]:
     if kind == "openai_all":
         models = _parse_openai(payload, free_only=False)
         if provider == "nvidia_nim":
-            models = sorted(set(models).union(NVIDIA_FREE_CHAT_CANDIDATES))
+            # NVIDIA's /models includes paid, embedding, safety and
+            # other non-chat endpoints and can lag the public Catalog.
+            # Use only curated free chat candidates; the per-key real
+            # response probe decides which ones this key can serve.
+            models = list(NVIDIA_FREE_CHAT_CANDIDATES)
         return models
     if kind == "gemini":
         return _parse_gemini(payload)
