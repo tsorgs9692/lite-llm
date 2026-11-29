@@ -775,9 +775,7 @@ class AdminAPI:
         # available for later batches, while the router refuses every
         # model without a successful probe. Gemini's bounded free list is
         # fully checked now, so disable that key if none passed.
-        if (provider == "gemini" and no_working_model) or (
-            provider == "nvidia_nim" and no_working_model
-        ):
+        if provider in ("gemini", "nvidia_nim") and no_working_model:
             self.store.update_key(row["id"], {"is_active": False, "status": "disabled"})
             view["is_active"] = False
             view["status"] = "disabled"
