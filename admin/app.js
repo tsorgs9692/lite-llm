@@ -490,7 +490,11 @@
   function modelDetailHtml(k) {
     var models = k.discovered_models || [];
     var probes = k.model_probes || {};
-    var visibleModels = Array.from(new Set(Object.keys(probes).concat(models)));
+    // Only show actual successful response probes. Free-but-untested
+    // candidates and failed models stay out of the usable-model list.
+    var visibleModels = Object.keys(probes).filter(function (m) {
+      return probes[m] && probes[m].status === "working";
+    });
     var rank = { working: 0, failed: 1, skipped: 2, untested: 3 };
     visibleModels.sort(function (a, b) {
       return (rank[(probes[a] || {}).status || "untested"] -
@@ -514,7 +518,7 @@
           esc(m) + " · " + esc(state) + "</span>";
       }).join(" ") + (visibleModels.length > 60 ? ' <span class="muted">+' + (visibleModels.length - 60) + " more</span>" : "");
     } else if (status === "verified") {
-      body = '<span class="muted">No free models found for this key.</span>';
+      body = '<span class="muted">No free model has passed a real response check yet.</span>';
     } else if (status === "failed") {
       body = '<span class="error">Verification failed: ' + esc(k.models_error || "unknown reason") + "</span>";
     } else {
