@@ -27,9 +27,9 @@ list now contains only ids a client can actually send:
      A model listed under several keys appears once.
   3. any other combo names, sorted.
 
-A key whose models were never verified contributes only its own
-default model; a key with status "failed" contributes nothing
-beyond it. Disabled keys contribute nothing.
+For Gemini and OpenRouter, a default model is requestable only
+after a successful response probe; discovered models also require
+a successful probe. Disabled keys contribute nothing.
 """
 from __future__ import annotations
 
