@@ -768,17 +768,16 @@ class AdminAPI:
         # real response succeeds, and reveal only successful probes.
         working = [item for item in tested if item.get("status") == "working"]
         no_working_model = (
-            (not working) if provider in ("gemini", "openrouter") else
+            (not working) if provider == "gemini" else
             (not tested or tested[0].get("status") != "working")
         )
-        # Keep OpenRouter keys available for the next small probe batch
-        # while candidates remain. Router/model-list gates prevent any
-        # unverified model from being used. Disable only after all
-        # candidates have been checked and none has returned content.
-        can_continue_openrouter_scan = (
-            provider == "openrouter" and view["probe"].get("remaining", 0) > 0
-        )
-        if provider in ("openrouter", "nvidia_nim", "gemini") and no_working_model and not can_continue_openrouter_scan:
+        # OpenRouter scans only three candidates during add. Keep its key
+        # available for later batches, while the router refuses every
+        # model without a successful probe. Gemini's bounded free list is
+        # fully checked now, so disable that key if none passed.
+        if (provider == "gemini" and no_working_model) or (
+            provider == "nvidia_nim" and no_working_model
+        ):
             self.store.update_key(row["id"], {"is_active": False, "status": "disabled"})
             view["is_active"] = False
             view["status"] = "disabled"
