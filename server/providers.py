@@ -24,9 +24,6 @@ Validation endpoints (research report §3/§6.5):
     for a key whose real ceiling is 50 (fixed 2026-11-28).
     Source: https://openrouter.ai/docs/api_reference/limits
   * NVIDIA NIM: GET https://integrate.api.nvidia.com/v1/models
-    (catalog discovery). If that route is unavailable, validate the
-    NVIDIA key with the documented OpenAI-compatible POST
-    /v1/chat/completions API and a current free endpoint model.
   * Gemini: GET https://generativelanguage.googleapis.com/v1beta/models
     (key in the x-goog-api-key header)
   * xAI: GET https://api.x.ai/v1/models — also reveals whether the
@@ -57,6 +54,30 @@ import urllib.request
 #     models, strip the "models/" prefix.
 # models_auth: "bearer" (Authorization header) or "query_key"
 # (Gemini's native endpoint takes ?key=).
+# Stable Gemini chat models whose standard requests have a documented
+# free tier. The models endpoint also returns paid, preview, image and
+# audio models; it is not a free-tier catalog.
+GEMINI_MODEL_RPM_LIMITS = {
+    # Conservative starting guardrails based on the lower end of the
+    # published/observed ranges; each Google project can have different limits.
+    "gemini-3.8-flash": 10,
+    "gemini-3.5-flash": 10,
+    "gemini-2.5-flash": 10,
+    "gemini-3.5-flash-lite": 15,
+    "gemini-3.1-flash-lite": 15,
+    "gemini-2.5-flash-lite": 15,
+}
+
+GEMINI_FREE_CHAT_MODELS = frozenset({
+    "gemini-3.8-flash",
+    "gemini-3.5-flash",
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+    # Legacy free models remain usable on projects where Google still exposes them.
+    "gemini-2.5-flash",
+    "gemini-2.5-flash-lite",
+})
+
 PROVIDERS: dict[str, dict] = {
     "openrouter": {
         "display_name": "OpenRouter",
@@ -102,9 +123,9 @@ PROVIDERS: dict[str, dict] = {
         "validate_url": "https://generativelanguage.googleapis.com/v1beta/models",
         "validate_method": "GET",
         "timeout_ms": 15_000,
-        "default_model": "gemini-2.5-flash",
-        "daily_limit": 20,  # verify live in AI Studio; repeatedly cut
-        "reset_clock": "pacific-midnight",
+        "default_model": "gemini-3.8-flash",
+        "daily_limit": None,  # Google enforces dynamic per-project/model quotas
+        "reset_clock": None,
         "category": "freeTier",
         "models_url": "https://generativelanguage.googleapis.com/v1beta/models",
         "models_kind": "gemini",
@@ -161,21 +182,20 @@ def validate_key(
 ) -> ValidationResult:
     """Validate an upstream key live against its provider.
 
-    Returns ok=True only when the provider accepts the validation
-    endpoint. NVIDIA catalog keys additionally fall back to a real
-    response from the documented chat endpoint when model listing
-    is unavailable. A failed check rejects the key; never store an
-    unvalidated credential.
+    Returns ok=True only on an HTTP 200 from the provider's
+    validation endpoint. 401/403 means the key is wrong; a network
+    error or 5xx means 'could not verify' — the caller must reject
+    the key in both cases (never store an unvalidated key).
     """
     entry = PROVIDERS.get(provider)
     if entry is None:
         return ValidationResult(False, f"unknown provider: {provider}")
-    if provider == "nvidia_nim" and timeout == 15:
-        # NVIDIA's hosted trial endpoint can take longer to cold-start a
-        # model than the inexpensive GET /models path.
-        timeout = 30
 
     url = entry["validate_url"]
+    if provider == "nvidia_nim" and timeout == 15:
+        # NVIDIA hosted endpoints can cold-start more slowly than model listing.
+        timeout = 30
+
     if provider == "custom":
         if not base_url:
             return ValidationResult(False, "custom provider needs a base URL")
@@ -192,11 +212,6 @@ def validate_key(
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             payload = resp.read().decode("utf-8", "replace")
     except urllib.error.HTTPError as exc:
-        # NVIDIA's official API quickstart documents the chat-completion
-        # route, while /v1/models is only used here for model discovery.
-        # Some NVIDIA catalog keys/accounts cannot use the list route even
-        # though chat inference works, so validate through the documented
-        # route before rejecting those keys.
         if provider == "nvidia_nim" and exc.code in (403, 404, 405, 501):
             return _validate_nvidia_chat_key(key, timeout=timeout)
         if exc.code in (401, 403):
@@ -207,9 +222,6 @@ def validate_key(
             )
         return ValidationResult(False, f"provider returned HTTP {exc.code}")
     except (urllib.error.URLError, TimeoutError) as exc:
-        # The models list is not the documented inference interface. If
-        # NVIDIA's list route cannot be reached, still validate the key
-        # against the documented chat API before rejecting it.
         if provider == "nvidia_nim":
             return _validate_nvidia_chat_key(key, timeout=timeout)
         return ValidationResult(False, f"could not reach provider: {exc}")
@@ -292,6 +304,7 @@ def _validate_nvidia_chat_key(key: str, *, timeout: int) -> ValidationResult:
     if isinstance(content, str) and content.strip():
         return ValidationResult(True, "NVIDIA key and free chat endpoint are working")
     return ValidationResult(False, "NVIDIA accepted the key but the free chat endpoint returned no text")
+
 
 
 def resolve_chat_endpoint(
