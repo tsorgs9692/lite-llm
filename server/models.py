@@ -61,13 +61,15 @@ def build_models_list(store) -> list[dict]:
         provider, _, model = str(step).partition("/")
         if provider == "gemini" and model not in GEMINI_FREE_CHAT_MODELS:
             return False
+        if provider == "openrouter" and not model.endswith(":free"):
+            return False
+        def working(k):
+            return ((k.get("meta") or {}).get("model_probes") or {}).get(model, {}).get("status") == "working"
         return any(k.get("provider") == provider and (
             (k.get("model") == model and
-             (provider != "gemini" or
-              ((k.get("meta") or {}).get("model_probes") or {}).get(model, {}).get("status") == "working")) or
+             (provider not in ("gemini", "openrouter") or working(k))) or
             ((k.get("models_status") or "") == "verified" and
-             model in (k.get("discovered_models") or []) and
-             ((k.get("meta") or {}).get("model_probes") or {}).get(model, {}).get("status") == "working")
+             model in (k.get("discovered_models") or []) and working(k))
         ) for k in keys)
 
     # 1. The chain, then its usable steps in fallback order.
@@ -92,14 +94,23 @@ def build_models_list(store) -> list[dict]:
         provider = str(key.get("provider") or "")
         model = key.get("model")
         default_probe = ((key.get("meta") or {}).get("model_probes") or {}).get(model, {})
-        if (provider and model and (provider != "gemini" or
-                (model in GEMINI_FREE_CHAT_MODELS and default_probe.get("status") == "working"))):
+        openrouter_default_works = (
+            provider != "openrouter" or
+            (isinstance(model, str) and model.endswith(":free") and
+             default_probe.get("status") == "working")
+        )
+        gemini_default_works = (
+            provider != "gemini" or
+            (model in GEMINI_FREE_CHAT_MODELS and default_probe.get("status") == "working")
+        )
+        if provider and model and openrouter_default_works and gemini_default_works:
             add(f"{provider}/{model}")
         if (key.get("models_status") or "") == "verified":
             probes = (key.get("meta") or {}).get("model_probes") or {}
             for discovered in key.get("discovered_models") or []:
                 if (isinstance(discovered, str) and discovered and
                         (provider != "gemini" or discovered in GEMINI_FREE_CHAT_MODELS) and
+                        (provider != "openrouter" or discovered.endswith(":free")) and
                         (probes.get(discovered) or {}).get("status") == "working"):
                     add(f"{provider}/{discovered}")
 
