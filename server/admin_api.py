@@ -767,13 +767,18 @@ class AdminAPI:
         # the default plus two candidates. Activate only after at least one
         # real response succeeds, and reveal only successful probes.
         working = [item for item in tested if item.get("status") == "working"]
-        if provider in ("openrouter", "nvidia_nim", "gemini") and (
+        no_working_model = (
             (not working) if provider in ("gemini", "openrouter") else
             (not tested or tested[0].get("status") != "working")
-        ):
-            # A valid API key and a listed model do not prove chat works.
-            # Keep a newly added key out of rotation until the owner
-            # explicitly enables it after reviewing the failed probe.
+        )
+        # Keep OpenRouter keys available for the next small probe batch
+        # while candidates remain. Router/model-list gates prevent any
+        # unverified model from being used. Disable only after all
+        # candidates have been checked and none has returned content.
+        can_continue_openrouter_scan = (
+            provider == "openrouter" and view["probe"].get("remaining", 0) > 0
+        )
+        if provider in ("openrouter", "nvidia_nim", "gemini") and no_working_model and not can_continue_openrouter_scan:
             self.store.update_key(row["id"], {"is_active": False, "status": "disabled"})
             view["is_active"] = False
             view["status"] = "disabled"
