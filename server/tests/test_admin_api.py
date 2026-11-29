@@ -504,6 +504,35 @@ class TestDiscoveryAndTestDot(unittest.TestCase):
         self.assertEqual(len(followed["probe"]["tested"]), 3)
         self.assertEqual(len(store.get_key(body["id"])["meta"]["model_probes"]), 4)
 
+    def test_probe_retries_failed_configured_default_before_new_models(self):
+        default = "nvidia/nemotron-3-ultra-550b-a55b:free"
+        candidates = [f"vendor/model-{n}:free" for n in range(5)]
+        store = seeded_store()
+        row = store.insert_key({
+            "provider": "openrouter", "label": "Owner key",
+            "encrypted_key": encrypt_key("sk-or-test-key", KEY),
+            "key_last4": "test", "priority": 1, "is_active": True,
+            "status": "active", "daily_limit": 50, "daily_used": 0,
+            "model": default, "litellm_deployment": "or-owner",
+            "discovered_models": candidates,
+            "meta": {"model_probes": {default: {"status": "failed"}}},
+        })
+        probed = []
+        api = AdminAPI(
+            store, FakeSupabase(), KEY, discover=_no_discover,
+            probe=lambda provider, model, key: (
+                probed.append(model) or {"status": "working", "http_status": 200}
+            ),
+        )
+
+        status, body = _call(
+            api, "POST", f"/api/admin/keys/{row['id']}/probe", headers=AUTH
+        )
+
+        self.assertEqual(status, 200)
+        self.assertEqual(probed[0], default)
+        self.assertEqual(body["probe"]["tested"][0]["model"], default)
+
     def _add_key(self, api, key="sk-or-very-secret-key-1234"):
         with mock.patch.object(admin_api, "validate_key", return_value=self._ok_result()):
             return _call(api, "POST", "/api/admin/keys", headers=AUTH, body={

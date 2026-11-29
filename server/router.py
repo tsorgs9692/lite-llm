@@ -50,7 +50,12 @@ from .error_rules import (
     is_daily_cap_error,
 )
 from .locks import backoff_ms, format_retry_after, is_locked, lock_duration_ms, lock_until
-from .providers import GEMINI_MODEL_RPM_LIMITS, PROVIDERS, resolve_chat_endpoint
+from .providers import (
+    GEMINI_FREE_CHAT_MODELS,
+    GEMINI_MODEL_RPM_LIMITS,
+    PROVIDERS,
+    resolve_chat_endpoint,
+)
 from .rate_limits import GEMINI_RPM_GATE
 from .quota import is_exhausted, utc_today
 from .store import Store, StoreError, utc_today as store_utc_today

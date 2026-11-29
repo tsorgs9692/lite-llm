@@ -50,6 +50,15 @@ def _three_keys(store):
 
 
 class TestFillFirst(unittest.TestCase):
+    def test_gemini_free_default_routes(self):
+        store, fake = seeded_store(), FakeUpstream()
+        add_key_row(store, provider="gemini", deployment="gemini",
+                    model=GM_MODEL, priority=1, daily_limit=20, label="GM")
+        fake.set_json("gemini", 200, ok_completion("Gemini OK"))
+        result = _router(store, fake).handle_chat(_payload("gemini/" + GM_MODEL))
+        self.assertEqual(result.status, 200)
+        self.assertIn(b"Gemini OK", result.body)
+
     def test_extra_model_routes_only_after_working_probe(self):
         store, fake = seeded_store(), FakeUpstream()
         row = add_key_row(store, provider="openrouter", deployment="or-1",

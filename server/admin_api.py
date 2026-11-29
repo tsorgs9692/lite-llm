@@ -213,7 +213,10 @@ class AdminAPI:
             candidates = [m for m in candidates if m in GEMINI_FREE_CHAT_MODELS]
             previous = {m: result for m, result in previous.items()
                         if m in GEMINI_FREE_CHAT_MODELS}
-        # Refresh stale successes first; then try untested and failed models.
+        # Refresh stale successes first. Retry a failed configured default
+        # before exploring more catalog candidates: a transient 429 or a
+        # too-small probe budget must not leave the user's chosen model
+        # buried behind the rest of the list.
         now = datetime.now(UTC)
         stale = []
         for model in candidates:
@@ -227,7 +230,10 @@ class AdminAPI:
                     stale.append(model)
         pending = [m for m in candidates if m not in previous]
         failed = [m for m in candidates if (previous.get(m) or {}).get("status") == "failed"]
-        selected = (stale + pending + failed)[:batch]
+        configured_default = str(row.get("model") or preferred or "")
+        failed_default = [m for m in failed if m == configured_default]
+        selected = (stale + failed_default + pending +
+                    [m for m in failed if m != configured_default])[:batch]
         tested = []
         for model in selected:
             try:

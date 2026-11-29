@@ -12,6 +12,8 @@ class TestModelProbe(unittest.TestCase):
             client.return_value.chat_completions.return_value = response
             result = probe_model("openrouter", "vendor/working:free", "secret")
         self.assertEqual(result["status"], "working")
+        payload = client.return_value.chat_completions.call_args.kwargs["payload"]
+        self.assertEqual(payload["max_tokens"], 128)
         self.assertNotIn("secret", str(result))
         self.assertNotIn("OK", str(result))
 

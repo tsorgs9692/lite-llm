@@ -1,8 +1,10 @@
 """Small real chat probes. Listing a model is not evidence it responds.
 
 Only free-tier providers are eligible; paid/custom providers are never probed
-automatically. A probe sends a short prompt, caps output at eight tokens, and
-stores status/latency only, never prompt or response content.
+automatically. A probe sends a short prompt, caps output at 128 tokens, and
+stores status/latency only, never prompt or response content. The larger cap is
+needed for reasoning models that can return HTTP 200 but spend a tiny token
+budget on reasoning without producing visible answer text.
 """
 from __future__ import annotations
 
@@ -23,7 +25,7 @@ def probe_model(provider: str, model: str, key: str, *, timeout: int = 12) -> di
         response = UpstreamClient(timeout=timeout).chat_completions(
             deployment="model-probe", provider=provider, model=bare,
             api_key=key, api_base=base, auth_header=auth,
-            payload={"messages": [{"role": "user", "content": "Reply with OK."}], "max_tokens": 8},
+            payload={"messages": [{"role": "user", "content": "Reply with OK."}], "max_tokens": 128},
         )
         data = response.json()
         choices = data.get("choices") or []
