@@ -50,13 +50,19 @@ log = logging.getLogger("lite-llm.discovery")
 
 MAX_MODELS = 500
 
-# NVIDIA model listing can lag behind its public API Catalog.
+# Keep these exact API model IDs (not the catalog URL slugs). NVIDIA's
+# /models endpoint may lag the catalog; real response probes still decide
+# which candidates are exposed as working to central-key clients. Kimi K3.1
+# Pro is included as requested, although NVIDIA currently says programmatic
+# API access is not available for it yet.
 NVIDIA_FREE_CHAT_CANDIDATES = (
     "nvidia/nemotron-3.5-lightning-30b-a3b",
-    "nvidia/nemotron-3.5-super-vl-120b-a12b",
     "minimaxai/minimax-m3.1-flash",
-    "z-ai/glm-5-3-flash",
+    "z-ai/glm-5.3-flash",
     "mistralai/mistral-large-4-1t-a52b",
+    "moonshotai/kimi-k3.1-pro",
+    "nvidia/nemotron-3.5-super-vl-120b-a12b",
+    "nvidia/nemotron-3-ultra-550b-a55b",
 )
 
 
