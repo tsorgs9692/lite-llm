@@ -24,6 +24,9 @@ Validation endpoints (research report §3/§6.5):
     for a key whose real ceiling is 50 (fixed 2026-11-28).
     Source: https://openrouter.ai/docs/api_reference/limits
   * NVIDIA NIM: GET https://integrate.api.nvidia.com/v1/models
+    (catalog discovery). If that route is unavailable, validate the
+    NVIDIA key with the documented OpenAI-compatible POST
+    /v1/chat/completions API and a current free endpoint model.
   * Gemini: GET https://generativelanguage.googleapis.com/v1beta/models
     (key in the x-goog-api-key header)
   * xAI: GET https://api.x.ai/v1/models — also reveals whether the
@@ -54,30 +57,6 @@ import urllib.request
 #     models, strip the "models/" prefix.
 # models_auth: "bearer" (Authorization header) or "query_key"
 # (Gemini's native endpoint takes ?key=).
-# Stable Gemini chat models whose standard requests have a documented
-# free tier. The models endpoint also returns paid, preview, image and
-# audio models; it is not a free-tier catalog.
-GEMINI_MODEL_RPM_LIMITS = {
-    # Conservative starting guardrails based on the lower end of the
-    # published/observed ranges; each Google project can have different limits.
-    "gemini-3.8-flash": 10,
-    "gemini-3.5-flash": 10,
-    "gemini-2.5-flash": 10,
-    "gemini-3.5-flash-lite": 15,
-    "gemini-3.1-flash-lite": 15,
-    "gemini-2.5-flash-lite": 15,
-}
-
-GEMINI_FREE_CHAT_MODELS = frozenset({
-    "gemini-3.8-flash",
-    "gemini-3.5-flash",
-    "gemini-3.5-flash-lite",
-    "gemini-3.1-flash-lite",
-    # Legacy free models remain usable on projects where Google still exposes them.
-    "gemini-2.5-flash",
-    "gemini-2.5-flash-lite",
-})
-
 PROVIDERS: dict[str, dict] = {
     "openrouter": {
         "display_name": "OpenRouter",
@@ -101,7 +80,10 @@ PROVIDERS: dict[str, dict] = {
         "validate_url": "https://integrate.api.nvidia.com/v1/models",
         "validate_method": "GET",
         "timeout_ms": 15_000,
-        "default_model": "meta/llama-3.2-90b-vision-instruct",
+        # Current NVIDIA API Catalog free chat endpoint. The old
+        # meta/llama-3.2-90b-vision-instruct default is no longer a
+        # reliable first-run model for newly issued catalog keys.
+        "default_model": "nvidia/nemotron-3.5-lightning-30b-a3b",
         "daily_limit": None,  # 40 req/min, no published daily cap
         "reset_clock": None,
         "category": "freeTier",
@@ -120,9 +102,9 @@ PROVIDERS: dict[str, dict] = {
         "validate_url": "https://generativelanguage.googleapis.com/v1beta/models",
         "validate_method": "GET",
         "timeout_ms": 15_000,
-        "default_model": "gemini-3.8-flash",
-        "daily_limit": None,  # Google enforces dynamic per-project/model quotas
-        "reset_clock": None,
+        "default_model": "gemini-2.5-flash",
+        "daily_limit": 20,  # verify live in AI Studio; repeatedly cut
+        "reset_clock": "pacific-midnight",
         "category": "freeTier",
         "models_url": "https://generativelanguage.googleapis.com/v1beta/models",
         "models_kind": "gemini",
@@ -179,14 +161,19 @@ def validate_key(
 ) -> ValidationResult:
     """Validate an upstream key live against its provider.
 
-    Returns ok=True only on an HTTP 200 from the provider's
-    validation endpoint. 401/403 means the key is wrong; a network
-    error or 5xx means 'could not verify' — the caller must reject
-    the key in both cases (never store an unvalidated key).
+    Returns ok=True only when the provider accepts the validation
+    endpoint. NVIDIA catalog keys additionally fall back to a real
+    response from the documented chat endpoint when model listing
+    is unavailable. A failed check rejects the key; never store an
+    unvalidated credential.
     """
     entry = PROVIDERS.get(provider)
     if entry is None:
         return ValidationResult(False, f"unknown provider: {provider}")
+    if provider == "nvidia_nim" and timeout == 15:
+        # NVIDIA's hosted trial endpoint can take longer to cold-start a
+        # model than the inexpensive GET /models path.
+        timeout = 30
 
     url = entry["validate_url"]
     if provider == "custom":
@@ -205,6 +192,13 @@ def validate_key(
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             payload = resp.read().decode("utf-8", "replace")
     except urllib.error.HTTPError as exc:
+        # NVIDIA's official API quickstart documents the chat-completion
+        # route, while /v1/models is only used here for model discovery.
+        # Some NVIDIA catalog keys/accounts cannot use the list route even
+        # though chat inference works, so validate through the documented
+        # route before rejecting those keys.
+        if provider == "nvidia_nim" and exc.code in (403, 404, 405, 501):
+            return _validate_nvidia_chat_key(key, timeout=timeout)
         if exc.code in (401, 403):
             return ValidationResult(False, f"provider rejected the key (HTTP {exc.code})")
         if exc.code == 402:
@@ -213,6 +207,11 @@ def validate_key(
             )
         return ValidationResult(False, f"provider returned HTTP {exc.code}")
     except (urllib.error.URLError, TimeoutError) as exc:
+        # The models list is not the documented inference interface. If
+        # NVIDIA's list route cannot be reached, still validate the key
+        # against the documented chat API before rejecting it.
+        if provider == "nvidia_nim":
+            return _validate_nvidia_chat_key(key, timeout=timeout)
         return ValidationResult(False, f"could not reach provider: {exc}")
 
     daily_limit = entry.get("daily_limit")
@@ -238,6 +237,61 @@ def validate_key(
         except (json.JSONDecodeError, AttributeError):
             pass
     return ValidationResult(True, "key is valid", daily_limit=daily_limit)
+
+
+def _validate_nvidia_chat_key(key: str, *, timeout: int) -> ValidationResult:
+    """Validate NVIDIA API Catalog credentials on its documented chat API.
+
+    NVIDIA's quickstart uses Bearer auth and
+    ``POST /v1/chat/completions``. A real, small response also proves the
+    account can invoke the selected free chat endpoint, unlike a models-list
+    request which says nothing about inference access.
+    """
+    url = "https://integrate.api.nvidia.com/v1/chat/completions"
+    body = json.dumps({
+        "model": PROVIDERS["nvidia_nim"]["default_model"],
+        "messages": [{"role": "user", "content": "Reply with OK."}],
+        "max_tokens": 128,
+        "stream": False,
+    }).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=body,
+        headers={
+            "Authorization": f"Bearer {key}",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            payload = json.loads(resp.read().decode("utf-8", "replace"))
+    except urllib.error.HTTPError as exc:
+        if exc.code == 401:
+            return ValidationResult(False, "NVIDIA rejected the API key (HTTP 401)")
+        if exc.code == 403:
+            return ValidationResult(
+                False,
+                "NVIDIA denied chat access (HTTP 403); check Developer Program membership and model endpoint access",
+            )
+        if exc.code == 402:
+            return ValidationResult(False, "NVIDIA reports insufficient API credits (HTTP 402)")
+        if exc.code == 429:
+            return ValidationResult(False, "NVIDIA rate-limited key validation (HTTP 429); retry after its cooldown")
+        return ValidationResult(False, f"NVIDIA chat validation returned HTTP {exc.code}")
+    except (urllib.error.URLError, TimeoutError):
+        return ValidationResult(False, "could not reach NVIDIA chat endpoint")
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return ValidationResult(False, "NVIDIA returned an unreadable chat response")
+
+    choices = payload.get("choices") if isinstance(payload, dict) else None
+    first = choices[0] if isinstance(choices, list) and choices else None
+    message = first.get("message") if isinstance(first, dict) else None
+    content = message.get("content") if isinstance(message, dict) else None
+    if isinstance(content, str) and content.strip():
+        return ValidationResult(True, "NVIDIA key and free chat endpoint are working")
+    return ValidationResult(False, "NVIDIA accepted the key but the free chat endpoint returned no text")
 
 
 def resolve_chat_endpoint(
