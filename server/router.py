@@ -42,6 +42,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
 from . import hooks as request_hooks
+from .discovery import NVIDIA_FREE_CHAT_CANDIDATES
 from . import crypto
 from . import request_context
 from .error_rules import (
@@ -312,18 +313,31 @@ class Router:
             if provider == "openrouter" and not model.endswith(":free"):
                 continue
             key_model = key.get("model")
-            if provider in ("gemini", "openrouter"):
-                probes = (key.get("meta") or {}).get("model_probes") or {}
-                if (probes.get(model) or {}).get("status") != "working":
+            if provider == "nvidia_nim":
+                # The owner can select curated NVIDIA free-chat candidates
+                # from a client and test them there. Keep the key scoped to
+                # the refreshed discovery list; an untested candidate is
+                # requestable but is never reported as confirmed working.
+                if model not in NVIDIA_FREE_CHAT_CANDIDATES:
                     continue
-            if key_model and key_model != model:
-                # Discovered extras are requestable only after a real chat
-                # probe returned non-empty text on this exact key/model.
-                probes = (key.get("meta") or {}).get("model_probes") or {}
-                if ((key.get("models_status") or "") != "verified" or
-                        model not in (key.get("discovered_models") or []) or
-                        (probes.get(model) or {}).get("status") != "working"):
+                if key_model != model and (
+                    (key.get("models_status") or "") != "verified" or
+                    model not in (key.get("discovered_models") or [])
+                ):
                     continue
+            else:
+                if provider in ("gemini", "openrouter"):
+                    probes = (key.get("meta") or {}).get("model_probes") or {}
+                    if (probes.get(model) or {}).get("status") != "working":
+                        continue
+                if key_model and key_model != model:
+                    # Discovered extras are requestable only after a real chat
+                    # probe returned non-empty text on this exact key/model.
+                    probes = (key.get("meta") or {}).get("model_probes") or {}
+                    if ((key.get("models_status") or "") != "verified" or
+                            model not in (key.get("discovered_models") or []) or
+                            (probes.get(model) or {}).get("status") != "working"):
+                        continue
             lock = locks.get((provider, model, key.get("id")))
             if lock and is_locked(lock.get("locked_until")):
                 continue
