@@ -169,34 +169,50 @@
     main { padding: 1rem .9rem 3rem; }
   }
 </style>
+<link rel="stylesheet" href="./premium.css">
 </head>
 <body>
 <div id="app">
   <aside id="sidebar" class="hidden">
-    <div class="brand">lite-llm<small>private admin panel</small></div>
+    <div class="brand-lockup">
+      <span class="brand-mark" aria-hidden="true">L</span>
+      <span class="brand-name">lite-llm<small>GATEWAY CONTROL</small></span>
+    </div>
+    <div class="nav-caption">Workspace</div>
     <nav id="nav">
-      <button class="nav-btn" data-route="overview">Overview</button>
-      <button class="nav-btn" data-route="keys">API Keys</button>
-      <button class="nav-btn" data-route="providers">Providers &amp; Fallback</button>
-      <button class="nav-btn" data-route="usage">Usage</button>
-      <button class="nav-btn" data-route="database">Database</button>
-      <button class="nav-btn" data-route="settings">Settings</button>
-      <button class="nav-btn" data-route="central">Central Key</button>
+      <button class="nav-btn" data-route="overview"><span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><rect x="3" y="3" width="8" height="8" rx="2"/><rect x="13" y="3" width="8" height="5" rx="2"/><rect x="13" y="10" width="8" height="11" rx="2"/><rect x="3" y="13" width="8" height="8" rx="2"/></svg></span>Overview</button>
+      <button class="nav-btn" data-route="keys"><span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><circle cx="8" cy="15" r="4"/><path d="m11 12 8-8 2 2-2 2 2 2-3 3-2-2-3 3"/></svg></span>API Keys</button>
+      <button class="nav-btn" data-route="providers"><span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M4 7h12M4 17h12M14 4l3 3-3 3M10 14l-3 3 3 3"/><circle cx="20" cy="7" r="1"/><circle cx="4" cy="17" r="1"/></svg></span>Providers &amp; Fallback</button>
+      <button class="nav-btn" data-route="usage"><span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M4 19V5M4 19h17"/><path d="m7 15 4-4 3 2 6-7"/><path d="M16 6h4v4"/></svg></span>Usage</button>
+      <button class="nav-btn" data-route="database"><span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v7c0 1.7 3.6 3 8 3s8-1.3 8-3V5M4 12v7c0 1.7 3.6 3 8 3s8-1.3 8-3v-7"/></svg></span>Database</button>
+      <div class="nav-caption nav-caption-secondary">Configuration</div>
+      <button class="nav-btn" data-route="settings"><span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.9l.1.1-1.7 2.9-.2-.1a1.7 1.7 0 0 0-1.8.3l-.1.1h-3.4l-.1-.2a1.7 1.7 0 0 0-1.6-1l-.2.1-2.9-1.7.1-.2a1.7 1.7 0 0 0-.3-1.8l-.1-.1v-3.4l.2-.1a1.7 1.7 0 0 0 1-1.6l-.1-.2 1.7-2.9.2.1a1.7 1.7 0 0 0 1.8-.3l.1-.1h3.4l.1.2a1.7 1.7 0 0 0 1.6 1l.2-.1 2.9 1.7-.1.2a1.7 1.7 0 0 0 .3 1.8l.1.1V15z" transform="translate(-2 -2)"/></svg></span>Settings</button>
+      <button class="nav-btn" data-route="central"><span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M12 3 20 6v5c0 5-3.4 8.2-8 10-4.6-1.8-8-5-8-10V6l8-3Z"/><path d="M9 11.5a3 3 0 1 1 5.8 1.1L18 16h-2l-1.4-1.4-1 1H12l1.2-2.3A3 3 0 0 1 9 11.5Z"/></svg></span>Central Key</button>
     </nav>
     <div class="spacer"></div>
     <div class="side-foot">
-      <span id="admin-email"></span><br>
-      <button id="theme-btn" class="small" type="button">Dark / light</button>
-      <button id="signout-btn" class="small" type="button">Sign out</button>
+      <div class="account-card">
+        <span class="account-avatar" aria-hidden="true">A</span>
+        <span id="admin-email" class="account-email"></span>
+      </div>
+      <div class="account-actions">
+        <button id="theme-btn" class="small" type="button"><span aria-hidden="true">◐</span> Theme</button>
+        <button id="signout-btn" class="small" type="button">Sign out</button>
+      </div>
     </div>
   </aside>
 
   <main>
     <div id="topbar" class="hidden">
-      <h1 id="page-title">Overview</h1>
-      <span id="pill-gateway" class="pill mut">gateway: …</span>
-      <span id="pill-supabase" class="pill mut">supabase: …</span>
-      <span id="refresh-note" class="muted"></span>
+      <div class="topbar-copy">
+        <span class="eyebrow">Control plane</span>
+        <h1 id="page-title">Overview</h1>
+      </div>
+      <div class="topbar-meta">
+        <span id="pill-gateway" class="pill mut">gateway: …</span>
+        <span id="pill-supabase" class="pill mut">supabase: …</span>
+        <span id="refresh-note" class="muted"></span>
+      </div>
     </div>
     <div id="banner" class="hidden"></div>
 
