@@ -52,10 +52,12 @@ from datetime import date, datetime, timedelta, timezone
 from . import crypto
 from .discovery import discover_models
 from .models import build_models_list
+from .probes import probe_model
 from .providers import PROVIDERS, validate_key
 from .quota import utc_today
 from .store import Store, StoreError
 from .supabase_client import SupabaseClient
+from .supabase_client import SupabaseError
 
 log = logging.getLogger("lite-llm.admin")
 
@@ -162,6 +164,7 @@ class AdminAPI:
         encryption_key: bytes,
         render_sync=None,
         discover=None,
+        probe=None,
     ) -> None:
         self.store = store
         self.supabase = supabase
@@ -178,6 +181,55 @@ class AdminAPI:
         # for the real implementation. Injected for tests so no
         # network call happens in the suite.
         self._discover = discover or discover_models
+        self._probe = probe or probe_model
+
+    def _probe_and_store(self, key_id: str, provider: str, plaintext: str,
+                         models: list[str], *, batch: int = 3) -> dict:
+        """Probe a bounded batch. Persist results in existing meta JSONB.
+
+        A model remains 'listed' until a real non-empty chat response is
+        observed. Retrying scans the next untested models, then failed ones.
+        No automatic paid/custom probes and no unbounded quota drain.
+        """
+        row = self._get_key_or_404(key_id)
+        meta = dict(row.get("meta") or {})
+        previous = dict(meta.get("model_probes") or {})
+        if provider not in ("openrouter", "nvidia_nim", "gemini"):
+            return {"tested": [], "remaining": 0, "reason": "paid/custom provider requires manual use"}
+        candidates = list(dict.fromkeys(([row.get("model")] if row.get("model") else []) + models))
+        if provider == "openrouter":
+            candidates = [m for m in candidates if m.endswith(":free")]
+        # Refresh stale successes first; then try untested and failed models.
+        now = datetime.now(UTC)
+        stale = []
+        for model in candidates:
+            info = previous.get(model) or {}
+            checked_at = info.get("checked_at")
+            if info.get("status") == "working" and checked_at:
+                try:
+                    if (now - datetime.fromisoformat(checked_at)).total_seconds() > 86400:
+                        stale.append(model)
+                except (ValueError, TypeError):
+                    stale.append(model)
+        pending = [m for m in candidates if m not in previous]
+        failed = [m for m in candidates if (previous.get(m) or {}).get("status") == "failed"]
+        selected = (stale + pending + failed)[:batch]
+        tested = []
+        for model in selected:
+            try:
+                result = self._probe(provider, model, plaintext)
+            except Exception:  # noqa: BLE001 — an upstream probe must not break key management
+                log.exception("model probe failed for %s", provider)
+                result = {"status": "failed", "reason": "probe could not complete"}
+            # Store only bounded technical metadata. Never persist response text.
+            safe = {k: result[k] for k in ("status", "http_status", "latency_ms", "reason") if k in result}
+            safe["checked_at"] = datetime.now(UTC).isoformat()
+            previous[model] = safe
+            tested.append({"model": model, **safe})
+        meta["model_probes"] = previous
+        saved = self._patch_key_tolerant(key_id, {"meta": meta})
+        return {"tested": tested, "remaining": len([m for m in candidates if m not in previous]),
+                "saved": saved}
 
     # -- Render env-var mirror (best-effort, never raises) -----------
     def _render_sync_status(self) -> dict:
@@ -458,6 +510,8 @@ class AdminAPI:
             return 200, self.test_key(rest[1])
         if method == "POST" and len(rest) == 3 and rest[0] == "keys" and rest[2] == "verify":
             return 200, self.verify_key(rest[1])
+        if method == "POST" and len(rest) == 3 and rest[0] == "keys" and rest[2] == "probe":
+            return 200, self.probe_key(rest[1])
         if method == "POST" and len(rest) == 3 and rest[0] == "keys" and rest[2] == "toggle":
             return 200, self.toggle_key(rest[1], data)
         if method == "DELETE" and len(rest) == 2 and rest[0] == "keys":
@@ -478,6 +532,8 @@ class AdminAPI:
             return 200, {"cleared": self.store.delete_all_locks()}
         if method == "GET" and rest == ["usage"]:
             return 200, self.usage(query.get("period", ["today"])[0])
+        if method == "GET" and rest == ["diagnostics"]:
+            return 200, self.diagnostics()
         if method == "GET" and rest == ["providers"]:
             return 200, {"providers": self.store.list_providers()}
         if method == "GET" and rest == ["locks"]:
@@ -492,7 +548,50 @@ class AdminAPI:
             return 201, self.generate_central_key(data, user)
         if method == "POST" and len(rest) == 3 and rest[0] == "central-keys" and rest[2] == "revoke":
             return 200, self.revoke_central_key(rest[1])
+        if method == "GET" and rest == ["guests"]:
+            return 200, {"guests": self.list_guests()}
+        if method == "POST" and rest == ["guests"]:
+            return 201, self.create_guest(data, user)
+        if method == "POST" and len(rest) == 3 and rest[0] == "guests" and rest[2] == "disable":
+            return 200, self.disable_guest(rest[1])
         raise AdminError(404, f"unknown admin endpoint: {method} {path}")
+
+    def list_guests(self) -> list[dict]:
+        return [{"user_id": g.get("user_id"), "email": g.get("email"),
+                 "is_active": g.get("is_active"), "created_at": g.get("created_at")}
+                for g in self.store.list_guests()]
+
+    def create_guest(self, data: dict, user: dict) -> dict:
+        email = str(data.get("email") or "").strip().lower()
+        if not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", email) or len(email) > 254:
+            raise AdminError(400, "enter a valid email address")
+        if any(g.get("email", "").lower() == email for g in self.store.list_guests()):
+            raise AdminError(409, "this email already has guest access")
+        password = secrets.token_urlsafe(24)
+        try:
+            auth_user = self.supabase.create_user(email, password)
+        except SupabaseError as exc:
+            raise AdminError(502, "could not create guest login in Supabase Auth") from exc
+        guest_id = str(auth_user["id"])
+        try:
+            row = self.store.insert_guest({"user_id": guest_id, "email": email,
+                                           "created_by": str(user["id"]), "is_active": True})
+        except Exception:
+            try:
+                self.supabase.delete_user(guest_id)
+            except Exception:
+                log.exception("could not roll back guest Auth user %s", guest_id)
+            raise
+        return {"user_id": guest_id, "email": email, "is_active": True,
+                "password": password, "created_at": row.get("created_at")}
+
+    def disable_guest(self, guest_id: str) -> dict:
+        row = self.store.get_guest(guest_id)
+        if not row:
+            raise AdminError(404, "guest not found")
+        updated = self.store.set_guest_active(guest_id, False)
+        return {"user_id": guest_id, "email": row.get("email"), "is_active": False,
+                "created_at": updated.get("created_at")}
 
     # -- endpoints --------------------------------------------------------------
     def overview(self) -> dict:
@@ -596,6 +695,7 @@ class AdminAPI:
             "models_status": row.get("models_status", "unverified"),
             "models_verified_at": row.get("models_verified_at"),
             "models_error": row.get("models_error"),
+            "model_probes": (row.get("meta") or {}).get("model_probes") or {},
         }
 
     def add_key(self, data: dict) -> dict:
@@ -637,6 +737,19 @@ class AdminAPI:
         view = self._key_view(row)
         view["render_sync"] = self._sync_add_best_effort(provider, key)
         view["discovery"] = self._discover_and_store(row["id"], provider, key)
+        view["probe"] = self._probe_and_store(
+            row["id"], provider, key, view["discovery"].get("models") or [], batch=1
+        )
+        tested = view["probe"].get("tested") or []
+        if provider in ("openrouter", "nvidia_nim", "gemini") and (
+            not tested or tested[0].get("status") != "working"
+        ):
+            # A valid API key and a listed model do not prove chat works.
+            # Keep a newly added key out of rotation until the owner
+            # explicitly enables it after reviewing the failed probe.
+            self.store.update_key(row["id"], {"is_active": False, "status": "disabled"})
+            view["is_active"] = False
+            view["status"] = "disabled"
         return view
 
     def add_provider(self, data: dict) -> dict:
@@ -672,6 +785,18 @@ class AdminAPI:
             row["id"], "custom", key, base_url
         )
         return view
+
+    def probe_key(self, key_id: str) -> dict:
+        row = self._get_key_or_404(key_id)
+        try:
+            plaintext = crypto.decrypt_key(row["encrypted_key"], self.encryption_key)
+        except crypto.DecryptError as exc:
+            raise AdminError(500, "stored key cannot be decrypted") from exc
+        result = self._probe_and_store(
+            key_id, row["provider"], plaintext, row.get("discovered_models") or []
+        )
+        return {"id": key_id, "probe": result,
+                "model_probes": (self._get_key_or_404(key_id).get("meta") or {}).get("model_probes") or {}}
 
     def test_key(self, key_id: str) -> dict:
         """The panel's Test action: a real lightweight check with the
@@ -812,6 +937,44 @@ class AdminAPI:
         for key, value in data.items():
             self.store.set_setting(key, value)
         return {"settings": self.store.list_settings()}
+
+    def diagnostics(self) -> dict:
+        """Operational sample: attempts, not distinct client requests.
+
+        Each fallback writes an attempt to usage_history. Keep the payload
+        bounded and exclude prompts, keys and raw provider error bodies.
+        """
+        rows = self.store.recent_rows("usage_history", 100, "created_at.desc")
+        errors: dict[str, int] = {}
+        successful = 0
+        attempts = []
+        traces: dict[str, list[dict]] = {}
+        for row in rows:
+            code = row.get("status_code")
+            ok = isinstance(code, int) and 200 <= code < 300
+            successful += int(ok)
+            if not ok:
+                label = str(row.get("error_type") or code or "unknown")[:40]
+                errors[label] = errors.get(label, 0) + 1
+            attempts.append({
+                "created_at": row.get("created_at"),
+                "provider": row.get("provider"), "model": row.get("model"),
+                "status_code": code, "error_type": row.get("error_type"),
+                "request_id": row.get("request_id"),
+                "duration_ms": row.get("duration_ms"),
+                "prompt_tokens": row.get("prompt_tokens"),
+                "completion_tokens": row.get("completion_tokens"),
+            })
+            if row.get("request_id"):
+                traces.setdefault(str(row["request_id"]), []).append({
+                    "provider": row.get("provider"), "model": row.get("model"),
+                    "status_code": code, "duration_ms": row.get("duration_ms"),
+                })
+        return {"sample_size": len(rows), "successful": successful,
+                "failed": len(rows) - successful, "errors": errors,
+                "attempts": attempts[:25],
+                "fallback_traces": [{"request_id": rid, "steps": list(reversed(steps))}
+                                    for rid, steps in traces.items() if len(steps) > 1][:5]}
 
     def usage(self, period: str) -> dict:
         days = _PERIODS.get(period)
@@ -999,3 +1162,48 @@ class AdminAPI:
 
 def _encode(payload: dict) -> bytes:
     return json.dumps(payload).encode("utf-8")
+
+
+class GuestAPI(AdminAPI):
+    """Small personal panel backed by a GuestStore, never global admin routes."""
+
+    def __init__(self, scoped_store: Store, registry: Store, supabase: SupabaseClient,
+                 encryption_key: bytes) -> None:
+        super().__init__(scoped_store, supabase, encryption_key)
+        self.registry = registry
+
+    def _require_admin(self, headers: dict) -> dict:
+        auth = self._header(headers, "authorization")
+        token = auth[7:] if auth.lower().startswith("bearer ") else ""
+        user = self.supabase.verify_user(token) if token else None
+        if not user:
+            raise AdminAuthError(401, "invalid or expired token")
+        guest = self.registry.get_guest(str(user.get("id")))
+        if not guest or not guest.get("is_active") or str(user.get("id")) != self.store.user_id:
+            raise AdminAuthError(403, "this account does not have guest access")
+        return user
+
+    def _route(self, method, path, query, data, user):
+        rest = path.removeprefix("/api/guest/")
+        reads = {"health", "overview", "keys", "usage", "diagnostics",
+                 "central-keys", "central-key-models"}
+        key_action = re.fullmatch(r"keys/[^/]+/(test|verify|probe|toggle)", rest)
+        key_delete = re.fullmatch(r"keys/[^/]+", rest)
+        revoke = re.fullmatch(r"central-keys/[^/]+/revoke", rest)
+        allowed = ((method == "GET" and rest in reads) or
+                   (method == "POST" and (rest in {"keys", "central-keys"} or key_action or revoke)) or
+                   (method == "DELETE" and key_delete))
+        if not allowed:
+            raise AdminError(403, "this action is unavailable in a personal workspace")
+        return super()._route(method, "/api/admin/" + rest, query, data, user)
+
+    def add_key(self, data: dict) -> dict:
+        if data.get("provider") not in ("openrouter", "nvidia_nim", "gemini"):
+            raise AdminError(403, "personal workspaces accept free-tier providers only")
+        return super().add_key(data)
+
+    def _sync_add_best_effort(self, provider: str, key: str) -> dict:
+        return {"status": "skipped", "message": "Personal keys stay in your private pool."}
+
+    def _sync_delete_best_effort(self, provider: str, key: str) -> dict:
+        return {"status": "skipped", "message": "Personal key removed from your pool."}

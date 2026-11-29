@@ -31,7 +31,8 @@ def _no_discover(provider, key, base_url=None):
 def _api(store=None, render_sync=None):
     store = store or seeded_store()
     return AdminAPI(store, FakeSupabase(), KEY, render_sync=render_sync,
-                    discover=_no_discover), store
+                    discover=_no_discover,
+                    probe=lambda provider, model, key: {"status": "working", "http_status": 200, "latency_ms": 1}), store
 
 
 def _sync_api(transport, store=None):
@@ -204,6 +205,22 @@ class TestAdminKeys(unittest.TestCase):
 
 
 class TestAdminCombosSettings(unittest.TestCase):
+    def test_diagnostics_counts_attempts_and_keeps_payload_bounded(self):
+        api, store = _api()
+        for code, kind in ((429, "daily_cap"), (200, None)):
+            store.record_usage({"provider": "openrouter", "model": "m",
+                                "status_code": code, "error_type": kind,
+                                "request_id": "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+                                "duration_ms": 42,
+                                "prompt_tokens": 2, "completion_tokens": 3})
+        status, body = _call(api, "GET", "/api/admin/diagnostics", headers=AUTH)
+        self.assertEqual(status, 200)
+        self.assertEqual((body["successful"], body["failed"]), (1, 1))
+        self.assertEqual(body["errors"], {"daily_cap": 1})
+        self.assertEqual(len(body["fallback_traces"][0]["steps"]), 2)
+        self.assertEqual(body["attempts"][0]["duration_ms"], 42)
+        self.assertNotIn("encrypted_key", json.dumps(body))
+
     def test_deferred_combo_strategy_cannot_be_saved(self):
         api, store = _api()
         for strategy in ("smart", "fusion"):
@@ -454,7 +471,8 @@ class TestDiscoveryAndTestDot(unittest.TestCase):
 
     def _api_with_discover(self, discover, store=None):
         store = store or seeded_store()
-        api = AdminAPI(store, FakeSupabase(), KEY, discover=discover)
+        api = AdminAPI(store, FakeSupabase(), KEY, discover=discover,
+                       probe=lambda provider, model, key: {"status": "working", "http_status": 200})
         return api, store
 
     @staticmethod
@@ -468,6 +486,23 @@ class TestDiscoveryAndTestDot(unittest.TestCase):
 
     def _ok_result(self):
         return type("R", (), {"ok": True, "message": "key is valid", "daily_limit": 50})()
+
+    def test_add_probes_one_and_followup_probes_next_three(self):
+        candidates = [f"vendor/model-{n}:free" for n in range(5)]
+        api, store = self._api_with_discover(
+            lambda provider, key, base_url=None: {
+                "status": "verified", "models": candidates,
+                "verified_at": "2026-11-29T00:00:00+00:00", "error": None,
+            }
+        )
+        status, body = self._add_key(api)
+        self.assertEqual(status, 201)
+        self.assertEqual(len(body["probe"]["tested"]), 1)
+        self.assertNotIn("sk-or-very-secret", json.dumps(body))
+        status, followed = _call(api, "POST", f"/api/admin/keys/{body['id']}/probe", headers=AUTH)
+        self.assertEqual(status, 200)
+        self.assertEqual(len(followed["probe"]["tested"]), 3)
+        self.assertEqual(len(store.get_key(body["id"])["meta"]["model_probes"]), 4)
 
     def _add_key(self, api, key="sk-or-very-secret-key-1234"):
         with mock.patch.object(admin_api, "validate_key", return_value=self._ok_result()):

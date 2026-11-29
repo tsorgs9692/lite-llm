@@ -148,7 +148,8 @@ class Store:
     def last_successful_provider(self, day: date) -> str | None:
         raise NotImplementedError
 
-    def usage_summary(self, start: date, end: date) -> list[dict]:
+    def usage_summary(self, start: date, end: date, key_ids: set[str] | None = None,
+                      owner_user_id: str | None = None, scoped: bool = False) -> list[dict]:
         raise NotImplementedError
 
     # -- combos / settings / providers / admins -----------------------
@@ -186,6 +187,18 @@ class Store:
         raise NotImplementedError
 
     def list_admins(self) -> list[dict]:
+        raise NotImplementedError
+
+    def get_guest(self, user_id: str) -> dict | None:
+        raise NotImplementedError
+
+    def insert_guest(self, row: dict) -> dict:
+        raise NotImplementedError
+
+    def list_guests(self) -> list[dict]:
+        raise NotImplementedError
+
+    def set_guest_active(self, user_id: str, active: bool) -> dict:
         raise NotImplementedError
 
     # -- read-only database browser (admin panel) -------------------
@@ -494,7 +507,7 @@ class SupabaseStore(Store):
                 return row.get("provider")
         return None
 
-    def usage_summary(self, start, end):
+    def usage_summary(self, start, end, key_ids=None, owner_user_id=None, scoped=False):
         """Daily aggregates for [start, end], built from
         ``usage_history`` (one row per request) — the ledger's
         merge-duplicates upsert overwrites ``requests`` to 1, so
@@ -504,10 +517,17 @@ class SupabaseStore(Store):
         cached_tokens, cost_usd — newest date first. Bounded by
         the 5000-row fetch; at this gateway's volume that covers
         months of history."""
+        if key_ids is not None and not key_ids:
+            return []
+        filters = {"created_at": f"gte.{_utc_day_start(start)}"}
+        if key_ids is not None:
+            filters["provider_key_id"] = "in.(" + ",".join(key_ids) + ")"
+        if scoped:
+            filters["owner_user_id"] = "is.null" if owner_user_id is None else f"eq.{owner_user_id}"
         rows = self._wrap(
             lambda: self.client.select(
                 "usage_history",
-                filters={"created_at": f"gte.{_utc_day_start(start)}"},
+                filters=filters,
                 order="created_at.desc",
                 limit=5000,
                 columns=(
@@ -614,6 +634,36 @@ class SupabaseStore(Store):
     def list_admins(self):
         return self._wrap(lambda: self.client.select("admins", order="email.asc"))
 
+    def get_guest(self, user_id):
+        rows = self._wrap(lambda: self.client.select(
+            "guest_accounts", filters={"user_id": f"eq.{user_id}"}))
+        return rows[0] if rows else None
+
+    def insert_guest(self, row):
+        return self._wrap(lambda: self.client.insert("guest_accounts", row))
+
+    def list_guests(self):
+        return self._wrap(lambda: self.client.select("guest_accounts", order="created_at.desc"))
+
+    def set_guest_active(self, user_id, active):
+        rows = self._wrap(lambda: self.client.update(
+            "guest_accounts", {"user_id": f"eq.{user_id}"}, {"is_active": active}))
+        return rows[0] if rows else {}
+
+    def recent_rows_for_keys(self, key_ids, limit=100):
+        if not key_ids:
+            return []
+        # key_ids originate only from server-owned UUID rows, never user input.
+        return self._wrap(lambda: self.client.select(
+            "usage_history", filters={"provider_key_id": "in.(" + ",".join(key_ids) + ")"},
+            order="created_at.desc", limit=limit))
+
+    def recent_rows_for_owner(self, owner_user_id, limit=100):
+        owner_filter = "is.null" if owner_user_id is None else f"eq.{owner_user_id}"
+        return self._wrap(lambda: self.client.select(
+            "usage_history", filters={"owner_user_id": owner_filter},
+            order="created_at.desc", limit=limit))
+
     # -- read-only database browser (admin panel) -------------------
     def count_rows(self, table):
         return self._wrap(lambda: self.client.count(table))
@@ -640,6 +690,7 @@ class MemoryStore(Store):
         self.providers: dict[str, dict] = {}
         self.admins: dict[str, dict] = {}
         self.central_keys: dict[str, dict] = {}
+        self.guests: dict[str, dict] = {}
 
     # -- keys -----------------------------------------------------------
     def list_keys(self, provider=None, active_only=True):
@@ -791,11 +842,33 @@ class MemoryStore(Store):
                 return row.get("provider")
         return None
 
-    def usage_summary(self, start, end):
+    def usage_summary(self, start, end, key_ids=None, owner_user_id=None, scoped=False):
+        if scoped:
+            cells = {}
+            for row in self.history:
+                day = str(row.get("created_at", ""))[:10]
+                if not (start.isoformat() <= day <= end.isoformat()):
+                    continue
+                if row.get("owner_user_id") != owner_user_id:
+                    continue
+                if key_ids is not None and row.get("provider_key_id") not in key_ids:
+                    continue
+                key = (day, row.get("provider"), row.get("model"), row.get("provider_key_id"))
+                cell = cells.setdefault(key, {"date": day, "provider": row.get("provider"),
+                    "model": row.get("model"), "provider_key_id": row.get("provider_key_id"),
+                    "requests": 0, "tokens_in": 0, "tokens_out": 0,
+                    "cached_tokens": 0, "cost_usd": 0})
+                cell["requests"] += 1
+                cell["tokens_in"] += int(row.get("prompt_tokens") or 0)
+                cell["tokens_out"] += int(row.get("completion_tokens") or 0)
+                cell["cached_tokens"] += int(row.get("cached_tokens") or 0)
+                cell["cost_usd"] += float(row.get("cost_usd") or 0)
+            return sorted(cells.values(), key=lambda c: c["date"], reverse=True)
         return [
             dict(cell)
             for (d, _p, _m, _k), cell in self.ledger.items()
-            if start.isoformat() <= d <= end.isoformat()
+            if start.isoformat() <= d <= end.isoformat() and
+            (key_ids is None or _k in key_ids)
         ]
 
     # -- combos / settings / providers / admins -------------------------
@@ -839,6 +912,31 @@ class MemoryStore(Store):
 
     def list_admins(self):
         return [dict(v) for v in sorted(self.admins.values(), key=lambda r: r.get("email", ""))]
+
+    def get_guest(self, user_id):
+        row = self.guests.get(str(user_id))
+        return dict(row) if row else None
+
+    def insert_guest(self, row):
+        self.guests[str(row["user_id"])] = dict(row)
+        return dict(row)
+
+    def list_guests(self):
+        return [dict(v) for v in self.guests.values()]
+
+    def set_guest_active(self, user_id, active):
+        if str(user_id) not in self.guests:
+            return {}
+        self.guests[str(user_id)]["is_active"] = active
+        return dict(self.guests[str(user_id)])
+
+    def recent_rows_for_keys(self, key_ids, limit=100):
+        return sorted((dict(r) for r in self.history if r.get("provider_key_id") in key_ids),
+                      key=lambda r: str(r.get("created_at", "")), reverse=True)[:limit]
+
+    def recent_rows_for_owner(self, owner_user_id, limit=100):
+        return sorted((dict(r) for r in self.history if r.get("owner_user_id") == owner_user_id),
+                      key=lambda r: str(r.get("created_at", "")), reverse=True)[:limit]
 
     # -- read-only database browser (admin panel) -------------------
     _DB_TABLE_SOURCES = {

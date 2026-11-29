@@ -97,6 +97,12 @@ class FakeSupabase:
     def ping(self) -> bool:
         return True
 
+    def create_user(self, email: str, password: str) -> dict:
+        return {"id": "guest-created-id", "email": email}
+
+    def delete_user(self, user_id: str) -> None:
+        return None
+
 
 def seeded_store(store: MemoryStore | None = None) -> MemoryStore:
     """A MemoryStore with the default 'chat' combo and one admin.
